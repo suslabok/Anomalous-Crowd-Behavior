@@ -145,6 +145,18 @@ def test_localization_plot_is_score_selected_and_writes_png(tmp_path):
     assert got == [2, 4, 5] and out.stat().st_size > 1000
 
 
+def test_error_analysis_reports_fixed_rule_failures_without_retuning():
+    from vad.eval.error_analysis import diagnose_videos
+    from vad.eval.scoring import Normalizer
+
+    labels = np.zeros(30, int); labels[10:20] = 1
+    videos = [dict(id="v", raw=np.r_[np.zeros(10), np.full(10, 5.0), np.zeros(10)], labels=labels, fps=10.0)]
+    by_video, by_segment = diagnose_videos(videos, Normalizer(0, 1), threshold=3, smooth=1,
+                                           min_consecutive=1, warmup=2)
+    assert by_video[0]["detected"] == 1 and by_video[0]["false_alarms"] == 0
+    assert by_segment[0]["delay_frames"] == 0 and by_segment[0]["first_alarm_frame"] == 10
+
+
 # ---------------------------------------------------------------- sweep
 def _synthetic_scores(tmp_path):
     from vad.eval.sweep import save_scores

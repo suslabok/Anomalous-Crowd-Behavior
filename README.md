@@ -30,6 +30,13 @@ is causal by construction. `meta.fps` is the EFFECTIVE fps, used to convert Δt 
 `python scripts/sweep_operating_points.py --scores <results>/eval/<run>/scores.npz` (CPU, seconds) writes `sweep.csv`
 and `tradeoff.png`. It uses test labels, so it is analysis only: fix the reported operating point on normal validation data first.
 
+### Protocol B error analysis
+
+After a fixed-threshold cross-dataset evaluation, run
+`python scripts/error_analysis.py --eval-dir <results>/eval/<run>`. It writes per-video and per-segment CSVs that
+separate missed onsets, carry-over alarms and normal-video false positives. It reads saved scores and does not retune
+the source normalizer or threshold.
+
 ## Models
 - `unet`        Phase 2 baseline (conv U-Net, early fusion over time)
 - `spatial_vit` Phase 3: spatial Transformer branch + conv decoder; `model.spatial_frames=1` gives the last-frame-only ablation
