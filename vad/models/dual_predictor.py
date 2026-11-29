@@ -3,6 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from vad.models.decoder import TokenDecoder, skip_input
+from vad.models.memory import MemoryBank
 from vad.models.temporal import TemporalBranch
 from vad.models.vit import CrossAttention, SpatialBranch
 
@@ -39,7 +40,8 @@ class DualBranchPredictor(nn.Module):
 
     def __init__(self, img_size=224, patch=16, clip_len=8, embed_dim=256, depth_spatial=6, depth_temporal=2,
                  depth_fusion=2, heads=8, mlp_ratio=4.0, spatial_frames=1, temporal_input="flow",
-                 flow_scale=12.0, residual=True, head_init="zero", skip=False):
+                 flow_scale=12.0, residual=True, head_init="zero", skip=False, memory=False, mem_slots=256,
+                 mem_shrink=2.0, mem_tau=0.1):
         super().__init__()
         if temporal_input not in _TIN_CH:
             raise ValueError(f"temporal_input must be one of {list(_TIN_CH)}")
@@ -51,6 +53,11 @@ class DualBranchPredictor(nn.Module):
         self.fusion = nn.ModuleList([CrossFusionBlock(embed_dim, heads, mlp_ratio) for _ in range(depth_fusion)])
         self.merge = nn.Sequential(nn.Linear(2 * embed_dim, embed_dim), nn.LayerNorm(embed_dim))
         self.head = TokenDecoder(embed_dim, patch, zero_init=residual, head_init=head_init, skip=skip)
+        # Phase 5: memory of normal patterns between fusion and decoder, plus an auxiliary decoder that must rebuild the
+        # last input frame from the memory output alone (no skip path, so the tokens have to carry the content).
+        self.memory = MemoryBank(embed_dim, mem_slots, mem_shrink, mem_tau) if memory else None
+        self.recon = TokenDecoder(embed_dim, patch, zero_init=False, skip=False) if memory else None
+        self.aux = {}                                    # filled during training forwards, read by VADLitModule
 
     def _motion_input(self, clip, flow):
         parts = []
@@ -75,8 +82,13 @@ class DualBranchPredictor(nn.Module):
         for blk in self.fusion:
             s, m = blk(s, m)
         # Merge both, decode to pixels, and add the predicted change to the last frame.
-        delta = self.head(self.merge(torch.cat([s, m], dim=-1)), self.spatial.grid,
-                          skip_input(clip) if self.use_skip else None)
+        z = self.merge(torch.cat([s, m], dim=-1))
+        self.aux = {}
+        if self.memory is not None:
+            z, self.aux = self.memory(z)
+            if self.training:                            # L_recon: rebuild the last frame from the memory output
+                self.aux["recon"] = F.mse_loss(torch.sigmoid(self.recon(z, self.spatial.grid)).float(), clip[:, -1].float())
+        delta = self.head(z, self.spatial.grid, skip_input(clip) if self.use_skip else None)
         return clip[:, -1] + delta if self.residual else torch.sigmoid(delta)
 
     def set_keep_attn(self, flag: bool) -> None:

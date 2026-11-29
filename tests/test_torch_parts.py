@@ -332,3 +332,63 @@ def test_skip_via_build_model():
     assert build_model(cfg).head.skip is not None
     cfg.model.skip = False
     assert build_model(cfg).head.skip is None
+
+
+# ---------------------------------------------------------------- Phase 5: memory bank and auxiliary losses
+def test_memory_bank_weights_sparse_normalised_and_losses_only_in_training():
+    from vad.models.memory import MemoryBank
+    mb = MemoryBank(16, slots=32, shrink=2.0)
+    mb.keep_weights = True
+    z = torch.randn(2, 9, 16)
+    zh, aux = mb(z)
+    w = mb.last_weights
+    assert zh.shape == z.shape and w.shape == (2, 9, 32)
+    assert torch.allclose(w.sum(-1), torch.ones(2, 9), atol=1e-5) and float(w.min()) >= 0
+    assert set(aux) == {"mem", "compact"} and all(torch.isfinite(v) for v in aux.values())
+    mb.eval()
+    assert mb(z)[1] == {}                                                     # no loss terms at test time
+
+
+def test_memory_shrinkage_makes_addressing_sparser():
+    from vad.models.memory import MemoryBank
+    z = torch.randn(4, 9, 16)
+    dense, sparse = MemoryBank(16, 64, shrink=0.0), MemoryBank(16, 64, shrink=3.0)
+    sparse.load_state_dict(dense.state_dict())
+    for m in (dense, sparse):
+        m.keep_weights = True
+        m(z)
+    assert (sparse.last_weights > 0).float().sum() < (dense.last_weights > 0).float().sum()
+
+
+def test_dual_with_memory_aux_losses_gradients_and_copy_at_init():
+    from vad.models.dual_predictor import DualBranchPredictor
+    m = DualBranchPredictor(64, 16, 4, 32, 1, 1, 1, 4, 2.0, 1, "diff", 12.0, True, "small", skip=True,
+                            memory=True, mem_slots=16).train()
+    clip = torch.rand(2, 4, 3, 64, 64)
+    y = m(clip)
+    assert y.shape == (2, 3, 64, 64) and set(m.aux) == {"mem", "compact", "recon"}
+    (y.mean() + sum(m.aux.values())).backward()
+    assert m.memory.mem.grad.abs().sum() > 0 and m.recon.out.weight.grad.abs().sum() > 0
+    z = DualBranchPredictor(64, 16, 4, 32, 1, 1, 1, 4, 2.0, 1, "diff", 12.0, True, "zero", memory=True, mem_slots=16).eval()
+    with torch.no_grad():
+        assert torch.allclose(z(clip), clip[:, -1], atol=1e-6) and z.aux == {}   # zero head: still copy-last-frame
+
+
+def test_lit_module_adds_phase5_terms_in_training_only():
+    from vad.lit_module import VADLitModule
+    cfg = OmegaConf.load("configs/default.yaml")
+    cfg.model.name, cfg.model.memory, cfg.model.mem_slots, cfg.model.skip = "dual_branch", True, 16, True
+    cfg.model.embed_dim, cfg.model.depth, cfg.model.heads, cfg.model.mlp_ratio = 32, 1, 4, 2.0
+    cfg.model.depth_temporal, cfg.model.depth_fusion, cfg.model.temporal_input, cfg.model.head_init = 1, 1, "diff", "small"
+    cfg.data.clip_len, cfg.data.img_size = 4, 64
+    cfg.train.lambda_recon = cfg.train.lambda_compact = cfg.train.lambda_mem = 0.0
+    lit = VADLitModule(cfg)
+    batch = {"clip": torch.rand(2, 4, 3, 64, 64), "target": torch.rand(2, 3, 64, 64)}
+    torch.manual_seed(0); base = lit.training_step(batch, 0).item()
+    lit.cfg.train.lambda_recon = 1.0
+    torch.manual_seed(0); with_recon = lit.training_step(batch, 0).item()
+    assert with_recon > base                                                  # L_recon is now part of the loss
+    lit.eval()
+    with torch.no_grad():
+        v = lit.validation_step(batch, 0)
+    assert torch.isfinite(v) and not lit.model.aux                            # validation loss is L_pred only

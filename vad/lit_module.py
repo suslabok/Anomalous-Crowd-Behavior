@@ -9,7 +9,8 @@ from vad.utils.schedule import warmup_cosine
 
 
 class VADLitModule(pl.LightningModule):
-    """Training wrapper. L_pred = intensity (MSE) + gradient loss. L_recon / L_mem / L_compact come in Phase 5."""
+    """Training wrapper. L_pred = intensity (MSE) + gradient loss. With model.memory=true the loss becomes
+    L = L_pred + l1 * L_recon + l2 * L_mem + l3 * L_compact   (Phase 5; terms exist in training only)."""
 
     def __init__(self, cfg):
         super().__init__()
@@ -30,14 +31,23 @@ class VADLitModule(pl.LightningModule):
         l_int = F.mse_loss(pred, batch["target"])
         l_grad = gradient_loss(pred, batch["target"])
         # Pixel error keeps colours right; gradient error keeps edges sharp.
-        loss = l_int + self.cfg.train.gdl_weight * l_grad
+        l_pred = l_int + self.cfg.train.gdl_weight * l_grad
+        loss = l_pred
+        aux = getattr(self.model, "aux", None) or {}
+        if stage == "train" and aux:                      # Phase 5 terms (empty unless model.memory=true)
+            tc = self.cfg.train
+            for key, lam in (("recon", tc.get("lambda_recon", 0.0)), ("mem", tc.get("lambda_mem", 0.0)),
+                             ("compact", tc.get("lambda_compact", 0.0))):
+                if key in aux:
+                    loss = loss + lam * aux[key]
+                    self.log(f"train/l_{key}", aux[key].detach(), on_epoch=True, on_step=False)
         # Skill = how far below the trivial "copy the last frame" loss we are (0 = no better, 1 = perfect).
         with torch.no_grad():
             last = batch["clip"][:, -1]
             l_copy = F.mse_loss(last, batch["target"]) + self.cfg.train.gdl_weight * gradient_loss(last, batch["target"])
         on_step = stage == "train"
         self.log(f"{stage}/loss_copy", l_copy, on_epoch=True, on_step=False)
-        self.log(f"{stage}/skill", 1.0 - loss.detach() / l_copy.clamp_min(1e-8), prog_bar=(stage == "val"), on_epoch=True, on_step=False)
+        self.log(f"{stage}/skill", 1.0 - l_pred.detach() / l_copy.clamp_min(1e-8), prog_bar=(stage == "val"), on_epoch=True, on_step=False)
         self.log(f"{stage}/loss", loss, prog_bar=True, on_epoch=True, on_step=on_step)
         self.log(f"{stage}/l_int", l_int, on_epoch=True, on_step=False)
         self.log(f"{stage}/l_grad", l_grad, on_epoch=True, on_step=False)

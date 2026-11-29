@@ -31,6 +31,10 @@ model:
   dual_spatial_frames: 1
   depth_temporal: 2        # divided space-time attention blocks in the temporal branch
   depth_fusion: 2          # bidirectional cross-attention fusion blocks
+  memory: false            # Phase 5: memory bank of normal patterns (dual_branch only)
+  mem_slots: 256           # number of prototypes
+  mem_shrink: 2.0          # sparsity: addressing weights below shrink/slots are dropped (0 = off)
+  mem_tau: 0.1             # softmax temperature of the addressing
   temporal_input: flow     # flow | diff | both   (diff = frame differences, no optical flow needed)
   flow_scale: 12.0         # flow is divided by this (matches the flow cache's clipping range)
 
@@ -38,6 +42,9 @@ train:
   max_epochs: 40
   scheduler: none          # none | cosine (linear warm-up then cosine decay)
   warmup_steps: 300
+  lambda_recon: 0.1        # weight of L_recon (only used when model.memory=true)
+  lambda_mem: 0.0002       # weight of L_mem (entropy of the addressing weights)
+  lambda_compact: 0.1      # weight of L_compact (feature -> nearest prototype)
   gdl_weight: 1.0          # weight of the gradient loss inside L_pred
   lr: 1.0e-4
   weight_decay: 1.0e-5
