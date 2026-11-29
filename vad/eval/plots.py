@@ -44,3 +44,64 @@ def plot_tradeoff(rows, path) -> None:
     ax[1].set_xlabel("false alarms on normal footage (count)"); ax[1].set_ylabel("detection rate")
     ax[0].legend(fontsize=6, ncol=2)
     fig.tight_layout(); fig.savefig(path, dpi=110); plt.close(fig)
+
+
+def select_localization_frames(scores, warmup: int = 0, count: int = 6, min_gap: int = 8):
+    """Return high-score frame indices, spread over time rather than six adjacent copies.
+
+    Selection deliberately uses only the model score.  Labels and masks are drawn as annotations later,
+    never used to decide which frames look most suspicious.
+    """
+    scores = np.asarray(scores)
+    candidates = np.argsort(scores[warmup:])[::-1] + warmup
+    picked = []
+    for t in candidates:
+        if all(abs(int(t) - p) >= min_gap for p in picked):
+            picked.append(int(t))
+            if len(picked) == count:
+                break
+    return sorted(picked)
+
+
+def plot_localization_panels(store, error_maps, scores, labels, alarms, path, *, masks=None,
+                             warmup: int = 0, count: int = 6, min_gap: int = 8,
+                             sigma: float = 0.0) -> list[int]:
+    """Save target-frame/error-map panels for the most suspicious, causally scored frames.
+
+    ``error_maps`` is the per-pixel next-frame prediction error.  It is therefore available for every
+    predictor (including U-Net), unlike attention maps, and is a faithful explanation of the score.
+    When masks are available their contours are shown only as ground-truth context.
+    """
+    from vad.eval.metrics import blur_maps
+
+    chosen = select_localization_frames(scores, warmup, count, min_gap)
+    if not chosen:
+        return []
+    maps = np.asarray(error_maps, dtype=np.float32)
+    if sigma > 0:
+        maps = blur_maps(maps, sigma)
+    # One scale per video makes heat intensity comparable within the saved panel.  Do not use masks/labels.
+    vmax = float(np.percentile(maps[warmup:] if len(maps) > warmup else maps, 99.0))
+    vmax = max(vmax, 1e-8)
+    fig, axes = plt.subplots(len(chosen), 2, figsize=(8, 3.4 * len(chosen)), squeeze=False)
+    for row, t in enumerate(chosen):
+        frame = store.read_frame(t).transpose(1, 2, 0)
+        title = f"frame {t}  score={float(scores[t]):.2f}"
+        if alarms is not None and alarms[t]:
+            title += "  ALARM"
+        if labels is not None:
+            title += f"  label={int(labels[t])}"
+        axes[row, 0].imshow(frame)
+        axes[row, 0].set_title(title, fontsize=9)
+        axes[row, 0].axis("off")
+        axes[row, 1].imshow(frame)
+        heat = axes[row, 1].imshow(maps[t], cmap="inferno", vmin=0, vmax=vmax, alpha=0.62)
+        if masks is not None and np.any(masks[t]):
+            axes[row, 1].contour(masks[t], levels=[0.5], colors="cyan", linewidths=0.7)
+        axes[row, 1].set_title("prediction-error heatmap" + (" (cyan: annotation)" if masks is not None else ""), fontsize=9)
+        axes[row, 1].axis("off")
+    fig.colorbar(heat, ax=axes[:, 1].tolist(), shrink=0.8, label="squared RGB error")
+    fig.tight_layout()
+    fig.savefig(path, dpi=130, bbox_inches="tight")
+    plt.close(fig)
+    return chosen

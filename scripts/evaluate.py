@@ -56,6 +56,10 @@ def main():
     ap.add_argument("--config", default="configs/default.yaml")
     ap.add_argument("--name", default=None)
     ap.add_argument("--plots", action="store_true")
+    ap.add_argument("--localize", action="store_true",
+                    help="save causal prediction-error heatmap panels for each test video")
+    ap.add_argument("--localization-count", type=int, default=6,
+                    help="number of high-score, time-spaced frames in each localization panel")
     ap.add_argument("--batch-size", type=int, default=32)
     args, overrides = ap.parse_known_args()
 
@@ -99,14 +103,18 @@ def main():
     print(f"[eval] fitted on {len(val_ids)} normal videos {val_ids}: mean={norm.mean:.5f} std={norm.std:.5f} thr={thr:.3f}")
 
     # 2) score the target test videos
-    videos, pix, pix_anom = [], PixelAcc(ev.pixel_samples), PixelAcc(ev.pixel_samples)
+    videos, pix, pix_anom, localization = [], PixelAcc(ev.pixel_samples), PixelAcc(ev.pixel_samples), []
     for v in list_videos(paths.processed, target, "test"):
         ds = make_ds(target, v, "test")
         if ds.labels is None:
             raise RuntimeError(f"{target}/{v} has no frame labels")
         masks = ds.store.masks()
-        pe, maps = predict_video(model, ds, device, args.batch_size, ev.patch, masks is not None)
+        # Pixel maps are also the model-agnostic Phase-7 explanation: retain them when localization is requested,
+        # even for datasets without ground-truth masks.
+        pe, maps = predict_video(model, ds, device, args.batch_size, ev.patch, masks is not None or args.localize)
         videos.append(dict(id=v, raw=topk_mean(pe, ev.topk), labels=ds.labels, fps=ds.meta.fps))
+        if args.localize:
+            localization.append((v, ds.store, maps, masks))
         if masks is not None:
             blurred = blur_maps(maps, ev.map_sigma)
             w = dc.clip_len                                  # skip the warm-up frames (padded clips)
@@ -133,6 +141,18 @@ def main():
     if args.plots:
         from vad.eval.plots import plot_score_curves
         plot_score_curves(videos, thr, out_dir / "curves.png")
+    if args.localize:
+        from vad.eval.plots import plot_localization_panels
+        loc_dir = out_dir / "localization"
+        loc_dir.mkdir(exist_ok=True)
+        for v, store, maps, masks in localization:
+            rec = next(x for x in videos if x["id"] == v)
+            selected = plot_localization_panels(
+                store, maps, rec["score"], rec["labels"], rec["alarm"], loc_dir / f"{v}.png",
+                masks=masks, warmup=dc.clip_len, count=args.localization_count,
+                min_gap=dc.clip_len, sigma=ev.map_sigma,
+            )
+            print(f"  localized {v}: frames {selected}")
 
     d0 = m["detection"]["tol_0"]
     print("\n==== RESULTS", name, "====")

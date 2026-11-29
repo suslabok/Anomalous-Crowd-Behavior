@@ -23,6 +23,8 @@ is causal by construction. `meta.fps` is the EFFECTIVE fps, used to convert Δt 
 - Alarm threshold = percentile of normal validation scores; fixed from the source dataset in zero-shot runs (`--source`).
 - Reports frame AUC (causal micro/macro + published-style per-video-normalised), pixel AUC, time-to-detection
   (mean/median, detection rate, carry-over count, tolerance sensitivity), false alarms/hour, params/FLOPs/FPS.
+- Add `--localize` to save `localization/<video>.png`: time-spaced, high-score frames with causal prediction-error
+  heatmaps. Cyan contours are ground-truth masks when the dataset provides them; they never select or calibrate frames.
 
 ### Operating-point sweep
 `python scripts/sweep_operating_points.py --scores <results>/eval/<run>/scores.npz` (CPU, seconds) writes `sweep.csv`

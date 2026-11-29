@@ -125,6 +125,26 @@ def test_plot_writes_png(tmp_path):
     assert (tmp_path / "c.png").stat().st_size > 1000
 
 
+def test_localization_plot_is_score_selected_and_writes_png(tmp_path):
+    from vad.eval.plots import plot_localization_panels, select_localization_frames
+
+    # The top two scores are adjacent; min_gap makes the examples cover different moments in the video.
+    assert select_localization_frames([0, 1, 9, 8, 2, 7], warmup=1, count=3, min_gap=2) == [2, 4, 5]
+
+    class Store:
+        def read_frame(self, t):
+            return np.full((3, 32, 32), t / 10, np.float32)
+
+    err = np.zeros((6, 32, 32), np.float32); err[2, 8:16, 8:16] = 3
+    labels = np.zeros(6, int); labels[2] = 1
+    masks = np.zeros((6, 32, 32), np.uint8); masks[2, 8:16, 8:16] = 1
+    out = tmp_path / "localization.png"
+    got = plot_localization_panels(Store(), err, [0, 1, 9, 8, 2, 7], labels,
+                                   [0, 0, 1, 0, 0, 0], out, masks=masks, warmup=1,
+                                   count=3, min_gap=2, sigma=0)
+    assert got == [2, 4, 5] and out.stat().st_size > 1000
+
+
 # ---------------------------------------------------------------- sweep
 def _synthetic_scores(tmp_path):
     from vad.eval.sweep import save_scores
