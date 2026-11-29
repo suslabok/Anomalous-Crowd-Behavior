@@ -6,6 +6,7 @@ copy baseline. Give several learning rates (comma separated) to scan them in one
     python scripts/sanity_overfit.py data.dataset=ped2 model.name=unet --amp --lr 1e-4,1e-3
     python scripts/sanity_overfit.py data.dataset=ped2 model.name=spatial_vit model.head_init=small --amp --lr 1e-4,3e-4,1e-3,3e-3 --steps 600
     python scripts/sanity_overfit.py data.dataset=ped2 model.name=dual_branch data.flow_mode=precomputed model.head_init=small --amp --lr 3e-4,1e-3
+    python scripts/sanity_overfit.py data.dataset=ped2 model.name=spatial_vit model.skip=true model.head_init=small --amp --lr 3e-4,1e-3 --steps 600
 Options: --steps 400  --n 32 (clips)  --amp (16-bit mixed precision, as in train.py)  --lr default: train.lr
 
 skill = 1 - loss / copy_loss: 0 means no better than copying the last frame, 1 means perfect.

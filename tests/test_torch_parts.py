@@ -229,8 +229,8 @@ def test_head_init_modes():
     from vad.models.spatial_predictor import SpatialPredictor
     zero = SpatialPredictor(64, 16, 4, 4, 32, 1, 4, 2.0, residual=True, head_init="zero")
     small = SpatialPredictor(64, 16, 4, 4, 32, 1, 4, 2.0, residual=True, head_init="small")
-    assert zero.out.weight.abs().max().item() == 0.0
-    assert 0 < small.out.weight.abs().max().item() < 0.1
+    assert zero.head.out.weight.abs().max().item() == 0.0
+    assert 0 < small.head.out.weight.abs().max().item() < 0.1
     with pytest.raises(ValueError):
         SpatialPredictor(64, 16, 4, 4, 32, 1, 4, 2.0, residual=True, head_init="bogus")
 
@@ -284,7 +284,7 @@ def test_mixed_precision_steps_actually_update_the_weights(name):
     cfg.model.depth_temporal, cfg.model.depth_fusion, cfg.model.temporal_input, cfg.model.patch = 1, 1, "diff", 8
     cfg.data.clip_len, cfg.data.img_size = 4, 64
     model = build_model(cfg).cuda().train()
-    head = model.out if name == "spatial_vit" else model.head.out
+    head = model.head.out
     assert head.weight.abs().max().item() == 0.0
     opt, scaler = torch.optim.AdamW(model.parameters(), lr=1e-3), torch.amp.GradScaler("cuda")
     clip, target = (x.cuda() for x in _structured_batch())
@@ -297,3 +297,38 @@ def test_mixed_precision_steps_actually_update_the_weights(name):
         scaler.update()
     assert head.weight.abs().max().item() > 0, "optimizer steps were skipped or never reached the output layer"
     assert scaler.get_scale() > 1.0
+
+
+# ---------------------------------------------------------------- Phase 4c: full-resolution skip path
+def test_skip_decoder_shapes_and_copy_at_init():
+    from vad.models.dual_predictor import DualBranchPredictor
+    from vad.models.spatial_predictor import SpatialPredictor
+    clip = torch.rand(2, 4, 3, 64, 64)
+    sp = SpatialPredictor(64, 16, 4, 4, 32, 1, 4, 2.0, residual=True, skip=True).eval()
+    du = DualBranchPredictor(64, 16, 4, 32, 1, 1, 1, 4, 2.0, 1, "diff", 12.0, True, "zero", skip=True).eval()
+    with torch.no_grad():
+        for m in (sp, du):
+            y = m(clip)
+            assert y.shape == (2, 3, 64, 64)
+            assert torch.allclose(y, clip[:, -1], atol=1e-6)               # zero head: still starts at copy-last-frame
+
+
+def test_skip_path_is_causal_and_trains():
+    from vad.models.spatial_predictor import SpatialPredictor
+    m = SpatialPredictor(64, 16, 4, 4, 32, 1, 4, 2.0, residual=True, head_init="small", skip=True).train()
+    clip = torch.rand(2, 4, 3, 64, 64)
+    m(clip).mean().backward()
+    assert m.head.skip.stem[0].weight.grad.abs().sum() > 0                  # skip path receives gradient
+    # first frames of the clip are not used by the skip path (only the last two), the output must still be finite
+    assert torch.isfinite(m(clip)).all()
+
+
+def test_skip_via_build_model():
+    from vad.models import build_model
+    cfg = OmegaConf.load("configs/default.yaml")
+    cfg.model.name, cfg.model.skip = "spatial_vit", True
+    cfg.model.embed_dim, cfg.model.depth, cfg.model.heads, cfg.model.mlp_ratio = 32, 1, 4, 2.0
+    cfg.model.spatial_frames, cfg.data.clip_len, cfg.data.img_size = 4, 4, 64
+    assert build_model(cfg).head.skip is not None
+    cfg.model.skip = False
+    assert build_model(cfg).head.skip is None

@@ -15,7 +15,7 @@ def build_model(cfg):
         return UNetPredictor(cfg.data.clip_len, m.base_channels)
     if m.name == "spatial_vit":
         return SpatialPredictor(cfg.data.img_size, m.patch, cfg.data.clip_len, m.spatial_frames, m.embed_dim,
-                                m.depth, m.heads, m.mlp_ratio, m.residual, m.get("head_init", "zero"))
+                                m.depth, m.heads, m.mlp_ratio, m.residual, m.get("head_init", "zero"), m.get("skip", False))
     if m.name == "dual_branch":
         if m.temporal_input in ("flow", "both") and cfg.data.flow_mode == "none":
             raise ValueError("model.temporal_input=%s needs optical flow: run `python -m vad.data.flow <dataset>` and "
@@ -23,5 +23,5 @@ def build_model(cfg):
                              % m.temporal_input)
         return DualBranchPredictor(cfg.data.img_size, m.patch, cfg.data.clip_len, m.embed_dim, m.depth, m.depth_temporal,
                                    m.depth_fusion, m.heads, m.mlp_ratio, m.dual_spatial_frames, m.temporal_input,
-                                   m.flow_scale, m.residual, m.get("head_init", "zero"))
+                                   m.flow_scale, m.residual, m.get("head_init", "zero"), m.get("skip", False))
     raise ValueError(f"Unknown model: {m.name}")
