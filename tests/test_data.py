@@ -65,6 +65,13 @@ def test_store_clip_is_causal_and_shaped(toy):
     assert abs(d["target"].mean() * 255 - 100) < 3
 
 
+def test_store_frame_cache_is_bounded(toy):
+    s = VideoStore(toy, "toy", "train", "a", clip_len=4, img_size=224, cache=6)
+    for t in range(4, 20):
+        s.get_clip(t)
+    assert len(s._cache) <= 6                                       # cache never grows with video length
+
+
 def test_eval_start_padding_and_gt(toy):
     s = VideoStore(toy, "toy", "test", "t", clip_len=4, img_size=128)
     d = s.get_clip(0)                                                 # replicate-padded start

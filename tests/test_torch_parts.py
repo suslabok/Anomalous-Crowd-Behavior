@@ -392,3 +392,18 @@ def test_lit_module_adds_phase5_terms_in_training_only():
     with torch.no_grad():
         v = lit.validation_step(batch, 0)
     assert torch.isfinite(v) and not lit.model.aux                            # validation loss is L_pred only
+
+
+def test_training_dataset_keeps_a_small_frame_cache(tmp_path):
+    """Regression: 330 ShanghaiTech videos x 64 cached frames x 2 workers ran out of RAM (DataLoader workers killed in epoch 1)."""
+    import numpy as np
+    from vad.data import prepare
+    from vad.data.datasets import TrainClips
+    root = tmp_path / "processed"
+    for name in ("a", "b", "c"):
+        prepare.write_video(root, "toy", "train", name, [np.full((256, 256, 3), 10 * i, np.uint8) for i in range(40)], 25.0)
+    ds = TrainClips(root, "toy", ["a", "b", "c"], clip_len=4, img_size=64)
+    for k in range(len(ds)):
+        ds[k]
+    assert all(len(st._cache) <= st._cache_n <= 16 for st in ds.stores)
+    assert sum(len(st._cache) for st in ds.stores) <= 3 * 16

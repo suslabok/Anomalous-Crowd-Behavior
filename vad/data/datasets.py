@@ -16,10 +16,16 @@ def _tensors(d: dict) -> dict:
 class TrainClips(Dataset):
     """Normal-only training clips: input = frames [t-L, t-1], target = frame t."""
 
+    # Training samples jump randomly between videos, so a big per-video frame cache never gets re-used but does grow: with 330
+    # ShanghaiTech videos x 2 workers the default of 64 frames per video exhausted Colab's 12.7 GB RAM (workers "Killed").
+    # A clip needs clip_len + 1 frames, so a tiny cache is enough (it only de-duplicates the repeated frames of start padding).
+    TRAIN_CACHE_FRAMES = 12
+
     def __init__(self, processed_root, dataset, video_ids, clip_len, img_size, target_stride=1,
                  flow_mode="none", flow_root=None, flow_size=128, split="train"):
         self.stores = [VideoStore(processed_root, dataset, split, v, clip_len, img_size,
-                                  flow_mode, flow_root, flow_size) for v in video_ids]
+                                  flow_mode, flow_root, flow_size, cache=max(self.TRAIN_CACHE_FRAMES, clip_len + 2))
+                       for v in video_ids]
         # One sample per (video, target frame). The input is the frames BEFORE the target, so the model never sees the future.
         self.index = [(i, int(t)) for i, s in enumerate(self.stores)
                       for t in train_targets(s.num_frames, clip_len, target_stride)]

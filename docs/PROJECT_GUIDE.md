@@ -86,6 +86,7 @@ you are changing. Code the assistant produces arrives as a zip: unzip it into th
 
 ## A5. Known gotchas
 
+- **"DataLoader worker ... killed by signal: Killed" means the machine ran out of RAM** (not a bug in the model). Colab free has about 12.7 GB. If it happens: pull the latest code (the training frame cache was the cause on ShanghaiTech), then lower `data.num_workers=1` or `data.batch_size=8`. A run that crashed before finishing epoch 1 has no checkpoint, so rerunning the same command starts fresh.
 - **The dual/ViT models only work with `model.skip=true`.** Always report skip on/off in ablations.
 - **Use lr 1e-3 + `train.scheduler=cosine` for every model**, and the same recipe (epochs, schedule) for every row of a comparison table.
 - Colab runtime resets lose `/content`. Drive survives. Re-run the setup cells every session; the flow cache must be rebuilt each time.
@@ -213,6 +214,7 @@ Findings:
 
 ## B5. Changelog
 
+- 30 Nov 2026: **Fixed an out-of-memory crash when training on ShanghaiTech** (`DataLoader worker ... killed by signal: Killed` in epoch 1, both the U-Net and ViT runs, no checkpoint saved). Cause: every training video kept up to 64 decoded frames in RAM, per worker; 330 videos x 2 workers exceeded Colab's 12.7 GB. `TrainClips` now uses a 12-frame cache (regression test added). Ped2 and Avenue were never affected (16 videos).
 - 30 Nov 2026: Merged a teammate's contributions: heatmap panels (`evaluate.py --localize`, `vad/eval/plots.py`) and the Protocol B error-analysis tool (`vad/eval/error_analysis.py`, `scripts/error_analysis.py`), plus `myvenv/` in `.gitignore`. Changes on merge: localization panels are now written video by video (keeps RAM flat on ShanghaiTech instead of holding every video's error maps); error analysis reuses `alarm_signal` so its alarm rule cannot drift from the evaluation; fixed an inconsistent expected value in `test_localization_plot_is_score_selected_and_writes_png` (the function was right, the test was wrong). Neither feature has been run on a real checkpoint yet.
 - 29 Nov 2026: Merged the former HANDOVER.md into `docs/PROJECT_GUIDE.md` (Parts A and B) and rewrote the README. Avenue and ShanghaiTech converted and packed. Phase 5 memory bank trained once on Ped2 (no effect); control run added. Ped2 comparison of all models completed.
 - Nov 2026 (Phase 5): `vad/models/memory.py` (sparse-addressing memory bank), L_recon / L_mem / L_compact, `model.memory`, `train.lambda_*`.
@@ -408,7 +410,7 @@ The console output ends with a `RESULTS` block; that block is what to paste when
 
 ## C7. Tests
 
-`python -m pytest -q tests` (about 75 s on Colab; about 67 expected after the error-analysis tests were added: pytest prints the exact number, update this line when you run it). All use synthetic data.
+`python -m pytest -q tests` (about 75 s on Colab; about 69 expected after the error-analysis and cache tests were added: pytest prints the exact number, update this line when you run it). All use synthetic data.
 
 | File | Covers |
 |---|---|
