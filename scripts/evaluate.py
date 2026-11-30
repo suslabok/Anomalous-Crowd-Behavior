@@ -24,7 +24,7 @@ from vad.eval.metrics import PixelAcc, blur_maps
 from vad.eval.report import clean, summarize
 from vad.eval.runner import benchmark, predict_video
 from vad.eval.sweep import save_scores
-from vad.eval.scoring import causal_smooth, choose_threshold, fit_normalizer, topk_mean
+from vad.eval.scoring import alarm_signal, causal_smooth, choose_threshold, fit_normalizer, topk_mean
 from vad.lit_module import VADLitModule
 from vad.models import build_model
 from vad.utils.paths import get_paths
@@ -103,7 +103,10 @@ def main():
     print(f"[eval] fitted on {len(val_ids)} normal videos {val_ids}: mean={norm.mean:.5f} std={norm.std:.5f} thr={thr:.3f}")
 
     # 2) score the target test videos
-    videos, pix, pix_anom, localization = [], PixelAcc(ev.pixel_samples), PixelAcc(ev.pixel_samples), []
+    videos, pix, pix_anom = [], PixelAcc(ev.pixel_samples), PixelAcc(ev.pixel_samples)
+    loc_dir = out_dir / "localization"
+    if args.localize:
+        loc_dir.mkdir(parents=True, exist_ok=True)
     for v in list_videos(paths.processed, target, "test"):
         ds = make_ds(target, v, "test")
         if ds.labels is None:
@@ -114,7 +117,18 @@ def main():
         pe, maps = predict_video(model, ds, device, args.batch_size, ev.patch, masks is not None or args.localize)
         videos.append(dict(id=v, raw=topk_mean(pe, ev.topk), labels=ds.labels, fps=ds.meta.fps))
         if args.localize:
-            localization.append((v, ds.store, maps, masks))
+            # Normalizer and threshold are already fixed (fitted on normal validation video above), so this video's panel can be
+            # written now and its maps freed: keeping every video's maps would need several GB of RAM on ShanghaiTech.
+            from vad.eval.plots import plot_localization_panels
+            score_v = causal_smooth(norm(videos[-1]["raw"]), ev.smooth)
+            alarm_v = alarm_signal(score_v, thr, ev.min_consecutive)
+            alarm_v[:dc.clip_len] = False
+            selected = plot_localization_panels(
+                ds.store, maps, score_v, ds.labels, alarm_v, loc_dir / f"{v}.png",
+                masks=masks, warmup=dc.clip_len, count=args.localization_count,
+                min_gap=dc.clip_len, sigma=ev.map_sigma,
+            )
+            print(f"  localized {v}: frames {selected}")
         if masks is not None:
             blurred = blur_maps(maps, ev.map_sigma)
             w = dc.clip_len                                  # skip the warm-up frames (padded clips)
@@ -141,18 +155,6 @@ def main():
     if args.plots:
         from vad.eval.plots import plot_score_curves
         plot_score_curves(videos, thr, out_dir / "curves.png")
-    if args.localize:
-        from vad.eval.plots import plot_localization_panels
-        loc_dir = out_dir / "localization"
-        loc_dir.mkdir(exist_ok=True)
-        for v, store, maps, masks in localization:
-            rec = next(x for x in videos if x["id"] == v)
-            selected = plot_localization_panels(
-                store, maps, rec["score"], rec["labels"], rec["alarm"], loc_dir / f"{v}.png",
-                masks=masks, warmup=dc.clip_len, count=args.localization_count,
-                min_gap=dc.clip_len, sigma=ev.map_sigma,
-            )
-            print(f"  localized {v}: frames {selected}")
 
     d0 = m["detection"]["tol_0"]
     print("\n==== RESULTS", name, "====")

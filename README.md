@@ -1,59 +1,92 @@
-# Unsupervised Spatial-Temporal Transformer for Anomalous Crowd Behavior (COMP 493)
+# Unsupervised Spatial-Temporal Transformer for Early Detection and Localization of Anomalous Crowd Behavior
 
-## Layout
-- `configs/default.yaml`  config (OmegaConf, CLI-overridable)
-- `vad/data/common.py`    on-disk layout, segments, train/val split, causal clip indices
-- `vad/data/prepare.py`   raw -> common layout converters; `pack`/`unpack` tar on Drive
-- `vad/data/flow.py`      Farneback flow, uint8 cache
-- `vad/data/clips.py`     numpy core: causal clips, flow, labels, masks for one video
-- `vad/data/datasets.py`  torch wrappers: TrainClips, EvalVideo, build_train_val
-- `scripts/verify_dataset.py`  stats + preview image
-- `tests/`                synthetic-data tests (`python -m pytest -q tests`)
-- `train.py`              training entry point, auto-resumes from Drive
+COMP 493 final-year project, Department of Computer Science and Engineering, Kathmandu University.
+Authors: Sushma Acharya, Aayusha Jaspau. Supervisor: Dr. Pankaj Raj Dawadi.
 
-## Data contract
-Every dataset becomes `processed/<dataset>/<split>/<video>/{meta.json, frames/*.jpg, labels.npy, masks.npz}`
-at 256x256. A training sample is `clip [L,3,H,W]` (frames t-L..t-1), `target [3,H,W]` (frame t),
-optional `flow [L-1,2,F,F]`. Evaluation yields one sample per frame (start replicate-padded), so scoring
-is causal by construction. `meta.fps` is the EFFECTIVE fps, used to convert Δt to seconds.
+A video model is trained **only on normal crowd footage** to predict the next frame. Where the prediction is badly wrong,
+something unusual is happening: that gives a per-frame anomaly score and a per-pixel error map (localization).
 
-## Evaluation (Phase 2)
-`python scripts/evaluate.py --ckpt <run folder or .ckpt> --dataset ped2 --plots`
-- Frame score = mean of top-k patch errors, z-scored with NORMAL held-out source videos, causal trailing smoothing.
-- Alarm threshold = percentile of normal validation scores; fixed from the source dataset in zero-shot runs (`--source`).
-- Reports frame AUC (causal micro/macro + published-style per-video-normalised), pixel AUC, time-to-detection
-  (mean/median, detection rate, carry-over count, tolerance sensitivity), false alarms/hour, params/FLOPs/FPS.
-- Add `--localize` to save `localization/<video>.png`: time-spaced, high-score frames with causal prediction-error
-  heatmaps. Cyan contours are ground-truth masks when the dataset provides them; they never select or calibrate frames.
+Two things set this project apart from most published video-anomaly-detection work:
 
-### Operating-point sweep
-`python scripts/sweep_operating_points.py --scores <results>/eval/<run>/scores.npz` (CPU, seconds) writes `sweep.csv`
-and `tradeoff.png`. It uses test labels, so it is analysis only: fix the reported operating point on normal validation data first.
+1. **Early detection is a primary metric.** Besides AUC we report *time-to-detection*: how many frames after an anomaly
+   starts the alarm fires. Scoring is strictly causal, so the score of frame *t* never uses a later frame.
+2. **Zero-shot cross-dataset transfer** (Protocol B): train on ShanghaiTech, test on Ped2 / Avenue / UCF-Crime with no
+   fine-tuning and a fixed alarm threshold, next to the usual within-dataset test (Protocol A).
 
-### Protocol B error analysis
+## Where the project stands (29 Nov 2026)
 
-After a fixed-threshold cross-dataset evaluation, run
-`python scripts/error_analysis.py --eval-dir <results>/eval/<run>`. It writes per-video and per-segment CSVs that
-separate missed onsets, carry-over alarms and normal-video false positives. It reads saved scores and does not retune
-the source normalizer or threshold.
+| Done | Not done yet |
+|---|---|
+| Data pipeline for Ped2, Avenue and ShanghaiTech, converted and verified on the real files | Training and evaluation on Avenue and ShanghaiTech |
+| Causal evaluation harness (frame/pixel AUC, time-to-detection, false alarms, FPS), heatmap panels (`--localize`) and a Protocol B error-analysis tool | Protocol B (zero-shot) runs |
+| Four models: copy-last-frame, U-Net, spatial ViT, dual-branch (spatial + temporal + cross-attention) | Heatmap figures from real runs, backbone and efficiency studies |
+| Memory bank and auxiliary losses (code, trained once on Ped2) | Remaining ablations, several seeds, literature comparison table |
+| Full Ped2 comparison of all models | Demo application and the final report |
 
-## Models
-- `unet`        Phase 2 baseline (conv U-Net, early fusion over time)
-- `spatial_vit` Phase 3: spatial Transformer branch + conv decoder; `model.spatial_frames=1` gives the last-frame-only ablation
-Train: `python train.py data.dataset=ped2 model.name=spatial_vit train.scheduler=cosine run_name=ped2_vit_spatial`
+**Ped2 results so far** (lr 1e-3, cosine schedule; single seed, 12 test videos, 5 genuine onsets):
 
-### Warm-up / arming rule
-The first `data.clip_len` frames of every video are scored from replicate-padded clips, which the model never sees in
-training. Evaluation therefore treats the detector as "not armed" until it has a full clip of real history: alarms are
-suppressed, and those frames are excluded from AUC, pixel AUC and the normal-footage hours. Segments that begin inside
-the warm-up are counted as detected/missed but excluded from delay statistics.
-- `dual_branch` Phase 4: spatial ViT (appearance) + temporal divided space-time attention (motion) + bidirectional cross-attention fusion.
-  `model.temporal_input=flow|diff|both` is the with/without optical flow ablation. Needs flow for `flow`/`both`:
-  `python -m vad.data.flow ped2` then `data.flow_mode=precomputed` (the flow cache lives on local disk: rebuild each Colab session).
-Train: `python train.py data.dataset=ped2 model.name=dual_branch data.flow_mode=precomputed train.scheduler=cosine run_name=ped2_dual`
+| Model | Frame AUC (causal micro) | Mean delay (frames) | False alarms | Params | FPS |
+|---|---|---|---|---|---|
+| U-Net | **0.906** | **33.6** | 1 | 1.9 M | 204 |
+| Spatial ViT + skip | 0.884 | 39.6 | 1 | 7.2 M | 140 |
+| Dual branch + skip | 0.886 | 38.8 | 1 | 11.7 M | 53 |
+| Dual + skip, 15 epochs, no memory | 0.867 | 37.8 | 1 | 11.7 M | about 70 |
+| Dual + skip + memory, 15 epochs | 0.867 | 37.8 | 1 | 12.1 M | about 70 |
 
-### Is the model actually learning? (added after the Phase 4 run)
-Always compare against the zero-parameter baseline that predicts the last frame:
-`python scripts/evaluate.py --ckpt copy --dataset ped2`. Training now logs `val/skill` (0 = no better than copying) and prints
-a warning at the end if it is below 0.05. `scripts/sanity_overfit.py` memorises a few real clips and says whether a model can
-beat the baseline at all. `model.head_init=zero|small` selects the output-layer init of the residual transformer models.
+What we learned: the plain U-Net is still the best model; the Transformer models beat the copy-last-frame baseline only after a
+full-resolution convolutional skip path was added to their decoder (a deviation from the proposal that must be disclosed); the memory
+bank made no measurable difference; differences below about 0.02 AUC or 10 frames of delay are within noise at this sample size.
+Findings, caveats, the experiment log and the deviations list are in `docs/PROJECT_GUIDE.md` (Part B).
+
+**Next steps:** (1) train and evaluate on ShanghaiTech (U-Net and spatial ViT first, `data.target_stride=16 train.max_epochs=10`);
+(2) Avenue; (3) Protocol B zero-shot (ShanghaiTech -> Ped2, Avenue, UCF-Crime) with error analysis; (4) decide what to do about the
+memory bank; (5) ablations, several seeds, localization figures, literature comparison table; (6) demo and report. Full list: B2.
+
+**Google Drive** (`MyDrive/vad_project/`): `archives/` processed dataset tars (Ped2, Avenue, ShanghaiTech), `raw/` original downloads
+(deletable), `checkpoints/<run_name>/`, `logs/`, `results/eval/...` and dataset preview images. Details: C9.
+
+## Documentation
+
+| File | Read it for |
+|---|---|
+| [docs/PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md) | **Start here.** Part A: setup, commands, working together, gotchas. Part B: definitions, status, remaining work, results, experiment log. Part C: what every file contains, data, models, evaluation, scripts, tests, config keys, Drive layout |
+| `configs/default.yaml` | Every setting, commented |
+| `notebooks/colab_setup.ipynb` | The original Colab setup notebook (current cells are in guide section A2) |
+
+## Quick start (Colab, T4 GPU)
+
+```python
+from google.colab import drive
+drive.mount('/content/drive')
+```
+```python
+!git clone https://github.com/suslabok/Anomalous-Crowd-Behavior.git /content/vad-transformer 2>/dev/null || (cd /content/vad-transformer && git pull)
+%cd /content/vad-transformer
+!pip install -q -r requirements.txt
+!python -m vad.data.prepare unpack ped2          # also: avenue, shanghaitech
+!python -m pytest -q tests
+```
+Train and evaluate the current best-practice recipe (learning rate 1e-3, cosine schedule) on Ped2:
+```python
+!python train.py data.dataset=ped2 model.name=unet train.lr=1e-3 train.scheduler=cosine run_name=ped2_unet_demo
+!python scripts/evaluate.py --ckpt /content/drive/MyDrive/vad_project/checkpoints/ped2_unet_demo --dataset ped2 --plots
+```
+Transformer models need `model.skip=true model.head_init=small`; the dual-branch model also needs the flow cache
+(`!python -m vad.data.flow ped2`, then `data.flow_mode=precomputed`). Full command list: `docs/PROJECT_GUIDE.md`, section A3.
+
+## Repository layout
+
+```
+train.py                 training entry point (auto-resumes from Drive)
+configs/default.yaml     all settings (OmegaConf, overridable on the command line)
+vad/data/                dataset converters, causal clip sampling, optical flow, torch datasets
+vad/models/              copy-last, U-Net, spatial ViT, temporal branch, dual-branch, memory bank, decoder, losses
+vad/eval/                causal scoring, metrics, report, operating-point sweep, plots, model runner
+vad/utils/               Colab-aware paths, seeding, LR schedule
+vad/lit_module.py        PyTorch Lightning wrapper (loss, optimiser, validation skill)
+scripts/                 evaluate, verify_dataset, sweep_operating_points, error_analysis, sanity_overfit, diagnose_floor
+tests/                   unit tests on synthetic data (run before every push)
+docs/                    reference documentation
+```
+
+Never commit datasets, checkpoints or tokens (`*.ckpt`, data and `outputs/` are git-ignored).

@@ -8,24 +8,20 @@ from __future__ import annotations
 import numpy as np
 
 from vad.eval.metrics import _auc, false_alarms, time_to_detection
-from vad.eval.scoring import causal_smooth
+from vad.eval.scoring import alarm_signal, causal_smooth
 
 
 def diagnose_videos(videos, norm, threshold: float, smooth: int, min_consecutive: int, warmup: int = 0):
     """Return one diagnostic row per video and one per annotated anomaly segment.
 
-    ``videos`` has the same raw-score contract as ``vad.eval.sweep.load_scores``.  Scores are normalised and
-    smoothed exactly as in evaluation; labels are used only to describe errors, never to select the rule.
+    ``videos`` has the same raw-score contract as ``vad.eval.sweep.load_scores``.  Scores are normalised, smoothed and
+    turned into alarms exactly as in evaluation (same ``alarm_signal``); labels are used only to describe errors,
+    never to select the rule.
     """
     video_rows, segment_rows = [], []
     for v in videos:
         score = causal_smooth(norm(v["raw"]), smooth)
-        alarm = score > threshold
-        if min_consecutive > 1:
-            run = 0
-            for i, above in enumerate(alarm):
-                run = run + 1 if above else 0
-                alarm[i] = run >= min_consecutive
+        alarm = alarm_signal(score, threshold, min_consecutive)
         alarm[:warmup] = False
         labels = np.asarray(v["labels"]) > 0
         active = slice(warmup, None)
