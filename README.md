@@ -89,4 +89,35 @@ tests/                   unit tests on synthetic data (run before every push)
 docs/                    reference documentation
 ```
 
-Never commit datasets, checkpoints or tokens (`*.ckpt`, data and `outputs/` are git-ignored).
+Never commit datasets or tokens (`*.ckpt` data inside `checkpoint/` and eval results inside `evals/` are git-ignored —
+add your own files there).
+
+## Lightweight Streamlit demo
+
+The demo presents causal score traces, alarm state, predicted frames and prediction-error heatmaps for a short uploaded
+video. It is deliberately not enabled until a final checkpoint has been chosen and evaluated.
+
+Folder layout for the demo (the `checkpoint/` and `evals/` directories are tracked but their contents are not — add
+your own files there):
+
+```
+checkpoint/
+  <your-checkpoint>.ckpt        # place your final .ckpt here
+evals/
+  <your-eval-run>/              # place your results/eval/<run> folder here
+    normalizer.json
+    metrics.json
+```
+
+```bash
+pip install -r requirements.txt
+cp config.example.py config.py
+# Fill FINAL_CHECKPOINT_PATH and FINAL_EVAL_DIR in config.py.
+streamlit run app.py
+```
+
+`FINAL_CHECKPOINT_PATH` should point to a `.ckpt` inside `checkpoint/` and `FINAL_EVAL_DIR` to a results folder inside
+`evals/`. The eval folder must come from `scripts/evaluate.py` for the exact same checkpoint; it supplies the frozen
+normalizer and alarm threshold. `config.py` is ignored by Git, so local model paths and deployment choices are not
+committed. The interface itself also describes these requirements and keeps the detector in a visible warm-up state for
+its first `clip_len` frames.

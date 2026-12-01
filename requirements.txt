@@ -12,3 +12,4 @@ tensorboard
 tqdm
 pytest
 matplotlib
+streamlit>=1.38

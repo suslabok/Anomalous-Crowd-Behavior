@@ -1,5 +1,13 @@
 __pycache__/
 outputs/
-*.ckpt
 .ipynb_checkpoints/
 myvenv/
+config.py
+model_res/
+.DS_Store
+
+# Keep the checkpoint and evals directories themselves, but ignore their contents
+checkpoint/*
+!checkpoint/.gitkeep
+evals/*
+!evals/.gitkeep
