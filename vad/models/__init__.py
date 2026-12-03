@@ -25,5 +25,5 @@ def build_model(cfg):
                                    m.depth_fusion, m.heads, m.mlp_ratio, m.dual_spatial_frames, m.temporal_input,
                                    m.flow_scale, m.residual, m.get("head_init", "zero"), m.get("skip", False),
                                    m.get("memory", False), m.get("mem_slots", 256), m.get("mem_shrink", 2.0),
-                                   m.get("mem_tau", 0.1))
+                                   m.get("mem_tau", 0.1), m.get("fusion", "cross"))
     raise ValueError(f"Unknown model: {m.name}")

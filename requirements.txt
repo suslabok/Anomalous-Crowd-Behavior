@@ -1,15 +1,19 @@
+# Training and evaluation
 torch
 torchvision
 pytorch-lightning>=2.2
 omegaconf
-timm
 opencv-python-headless
-albumentations
 scikit-learn
-torchmetrics
-scipy
-tensorboard
+scipy              # used by vad/data/prepare.py (.mat annotation files)
+tensorboard        # Lightning's TensorBoardLogger in train.py
 tqdm
-pytest
 matplotlib
-streamlit>=1.38
+pytest
+
+# Demo app (streamlit run app.py)
+streamlit          # also provides altair for the score chart
+
+# Not installed on purpose: nothing in the code imports them.
+#   timm           add back for the planned backbone study (Swin / DINOv2 features)
+#   albumentations, torchmetrics

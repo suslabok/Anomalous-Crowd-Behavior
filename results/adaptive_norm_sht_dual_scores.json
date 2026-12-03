@@ -1,0 +1,73 @@
+{
+ "calibrated_on_normal_val": {
+  "global (proposal baseline)": {
+   "thr": 3.441,
+   "auc_micro": 0.6794481822959287,
+   "auc_macro": 0.7914617642881405,
+   "detected": 40,
+   "segments": 194,
+   "delay_mean": 45.35,
+   "delay_median": 15.0,
+   "false_alarms": 9,
+   "fa_per_hour": 34.269093473183204
+  },
+  "per-scene (val-fitted)": {
+   "thr": 3.085,
+   "auc_micro": 0.673049997004219,
+   "auc_macro": 0.7914617642881405,
+   "detected": 99,
+   "segments": 194,
+   "delay_mean": 27.29787234042553,
+   "delay_median": 10.0,
+   "false_alarms": 158,
+   "fa_per_hour": 601.612974306994
+  },
+  "running (window 100, lag 30)": {
+   "thr": 13.296,
+   "auc_micro": 0.6263912773099484,
+   "auc_macro": 0.673256868143238,
+   "detected": 52,
+   "segments": 194,
+   "delay_mean": 32.61702127659574,
+   "delay_median": 6.0,
+   "false_alarms": 42,
+   "fa_per_hour": 159.9224362081883
+  },
+  "running (window 300, lag 30)": {
+   "thr": 10.926,
+   "auc_micro": 0.6453237956272759,
+   "auc_macro": 0.7074625904748196,
+   "detected": 63,
+   "segments": 194,
+   "delay_mean": 24.586206896551722,
+   "delay_median": 9.5,
+   "false_alarms": 53,
+   "fa_per_hour": 201.80688378652331
+  },
+  "running (window 300, lag 60)": {
+   "thr": 23.868,
+   "auc_micro": 0.6571893758676379,
+   "auc_macro": 0.7274554150508329,
+   "detected": 53,
+   "segments": 194,
+   "delay_mean": 20.3,
+   "delay_median": 13.0,
+   "false_alarms": 29,
+   "fa_per_hour": 110.42263452470144
+  }
+ },
+ "matched_false_alarms_analysis_only": {
+  "global": {
+   "FA<=5": 26,
+   "FA<=9": 41,
+   "FA<=20": 45,
+   "FA<=40": 52
+  },
+  "per-scene": {
+   "FA<=5": 23,
+   "FA<=9": 25,
+   "FA<=20": 32,
+   "FA<=40": 39
+  }
+ }
+}

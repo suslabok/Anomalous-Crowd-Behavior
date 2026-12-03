@@ -1,9 +1,9 @@
 # Project guide
 
 Everything about the project in one place: how to work on it, where it stands, and a reference for every file.
-Part A: working on the project. Part B: project state (definitions, status, remaining work, results, experiment log).
+Part A: working on the project. Part B: project state (definitions, status summary, Ped2 results, deviations). Status, remaining work, all results and the run log live in `docs/EXPERIMENT_LOG.md`.
 Part C: reference (every file, data, models, training, evaluation, scripts, tests, config, Drive, glossary).
-Last updated 29 November 2026. **Keep Part B current: add a line to the changelog (B5) whenever something important changes.**
+Last updated 1 December 2026. **Keep `docs/EXPERIMENT_LOG.md` current after every run, and add a line to the changelog (B5) whenever something important changes.**
 
 ---
 
@@ -41,7 +41,7 @@ drive.mount('/content/drive')
 !git clone https://github.com/suslabok/Anomalous-Crowd-Behavior.git /content/vad-transformer 2>/dev/null || (cd /content/vad-transformer && git pull)
 %cd /content/vad-transformer
 !pip install -q -r requirements.txt
-!python -m pytest -q tests          # expect 65 passed (61 confirmed on Colab; the 4 Phase 5 tests were added afterwards)
+!python -m pytest -q tests          # 61 passed on the last confirmed Colab run; about 67 to 70 expected now (unconfirmed: run once and record the count)
 !python -m vad.data.prepare unpack ped2
 ```
 4. **Sanity check:** `!python scripts/verify_dataset.py ped2` should end with `RESULT: OK`.
@@ -63,7 +63,7 @@ on a CPU runtime; only training and evaluation need the GPU.
 | Dual + memory bank (Phase 5) | add `model.memory=true` (weights: `train.lambda_recon=0.1 train.lambda_mem=0.0002 train.lambda_compact=0.1`, untuned) |
 | Fewer epochs / subsample a big dataset | `train.max_epochs=10 data.target_stride=16` (uses every 16th target frame) |
 | Evaluate (Protocol A) | `!python scripts/evaluate.py --ckpt /content/drive/MyDrive/vad_project/checkpoints/<run_name> --dataset ped2 --plots` |
-| Zero-shot test (Protocol B) | `... evaluate.py --ckpt <run> --source shanghaitech --dataset ped2` |
+| Zero-shot test (Protocol B) | `... evaluate.py --ckpt <run> --dataset ped2`. The source is taken from the checkpoint's training dataset (`--source` only overrides it). **Unpack the source dataset as well as the target**, because the threshold comes from the source's held-out normal videos |
 | Copy-last-frame baseline | `... evaluate.py --ckpt copy --dataset ped2` |
 | Heatmap panels (localization) | `... evaluate.py --ckpt <run> --dataset ped2 --localize` (adds `localization/<video>.png`; `--localization-count N` frames per panel) |
 | Protocol B failure analysis | `!python scripts/error_analysis.py --eval-dir <results>/eval/<run>_<source>_to_<target>` (CPU, seconds; never retunes anything) |
@@ -79,15 +79,18 @@ evaluation into chats, never the progress bars.
 
 - **Pull before you start, test before you push:** `git pull` -> work -> `!python -m pytest -q tests` -> `git add .` -> `git commit -m "what and why"` -> `git push`.
 - **Split work by files:** agree who owns which phase/folder. Tell each other before changing shared files (`configs/default.yaml`, `vad/eval/*`, `vad/data/common.py`): they define the results for everyone.
-- **Log every run** in the table below so nothing is lost on Drive.
+- **Log every run** in `docs/EXPERIMENT_LOG.md` (from VS Code only, never from Colab) so nothing is lost on Drive. A number goes in the log only when `evaluate.py` or `train.py` printed it; anything ASSUMED or PENDING must be confirmed before it appears in the report.
 
 A new chat has no memory of earlier ones. When asking for help, give it this file, the exact error text (copy from Colab), and the file
 you are changing. Code the assistant produces arrives as a zip: unzip it into the repo, run the tests, and push.
 
 ## A5. Known gotchas
 
-- **"DataLoader worker ... killed by signal: Killed" means the machine ran out of RAM** (not a bug in the model). Colab free has about 12.7 GB. If it happens: pull the latest code (the training frame cache was the cause on ShanghaiTech), then lower `data.num_workers=1` or `data.batch_size=8`. A run that crashed before finishing epoch 1 has no checkpoint, so rerunning the same command starts fresh.
-- **The dual/ViT models only work with `model.skip=true`.** Always report skip on/off in ablations.
+- **"DataLoader worker ... killed by signal: Killed" is probably the machine running out of RAM** (the cause was never confirmed). It happened once, on ShanghaiTech epoch 1, and the 12-frame cache fix (already in the repo) made both runs finish, which fits RAM but does not prove it. If it recurs: pull the latest code, use `data.num_workers=1` or `data.batch_size=8`, and run `cat /sys/fs/cgroup/memory.events; free -h` straight afterwards (a non-zero `oom_kill` confirms RAM). A run that crashed before finishing epoch 1 has no checkpoint, so rerunning the same command starts fresh.
+- **Protocol B needs the source dataset unpacked too.** Otherwise evaluation stops with `no held-out normal videos for source '<name>'`. Unpack source and target, then evaluate.
+- **A Colab disconnect during evaluation loses nothing.** Each evaluation saves to `results/eval/<run>_<source>_to_<target>/` on Drive as it finishes. Check that folder (`metrics.json`) before retraining or re-running anything. A finished training run only needs its evaluation re-run.
+- Paste only the last 12 to 22 lines of a command (`2>&1 | tail -22`) into chats, never progress bars.
+- **The dual/ViT models only work with `model.skip=true`.** Always report skip on/off in ablations. Measured (15 ep, Ped2): no-skip ViT and dual have val skill 0.000 and identical metrics to four decimals (they output the last frame); with skip +0.27.
 - **Use lr 1e-3 + `train.scheduler=cosine` for every model**, and the same recipe (epochs, schedule) for every row of a comparison table.
 - Colab runtime resets lose `/content`. Drive survives. Re-run the setup cells every session; the flow cache must be rebuilt each time.
 - Training speed is data-loading bound (about 47 s per epoch on Ped2 with 2 workers). ShanghaiTech needs `data.target_stride` and fewer epochs.
@@ -120,53 +123,36 @@ you are changing. Code the assistant produces arrives as a zip: unzip it into th
 - **Pixel AUC** (all frames pooled) is dominated by easy background pixels and is **not comparable with the literature**. Treat it as relative only.
 - **The sweep script uses test labels. It is for analysis, never for choosing the reported operating point.**
 
-## B2. Status, remaining work and open decisions
+## B2. Status and open decisions
 
-### Phases
+The detailed status, the prioritised remaining-work list (R1 to R15) and every result live in **`docs/EXPERIMENT_LOG.md`**. Summary as of 1 Dec 2026:
 
 | Phase | Content | Status |
 |---|---|---|
 | 0 | Repo, config, Lightning skeleton, Colab workflow | Done |
-| 1 | Data pipeline | **Done for Ped2, Avenue, ShanghaiTech** (converted, verified on the real files). UCF-Crime converter written and unit-tested on fake data, **not yet run on the real dataset** |
+| 1 | Data pipeline | Done for Ped2, Avenue, ShanghaiTech (converted, verified). UCF-Crime converter unit-tested on fake data, **not run on the real dataset** |
 | 2 | Evaluation harness + U-Net baseline | Done |
-| 3 | Spatial Transformer branch | Done (trained and evaluated on Ped2) |
-| 4 | Temporal branch (optical flow) + cross-attention fusion | Done (trained and evaluated on Ped2). Works only with the skip path (Phase 4c) |
-| 5 | Memory bank + L_recon, L_mem, L_compact | Done (trained and evaluated once on Ped2): no measurable effect |
-| 6 | Training on all three datasets | **Ped2 done. Avenue and ShanghaiTech not trained yet** |
-| 7 | Localization heatmaps | Pixel AUC from the error maps is computed. Heatmap panels (`evaluate.py --localize`) are written and unit-tested but **not yet run on a real checkpoint**; bounding boxes not built |
-| 8 | Protocol B zero-shot + error analysis | Evaluation code supports `--source`, and `scripts/error_analysis.py` (written and unit-tested on synthetic scores) explains failures after a run; **no Protocol B run yet** |
-| 9 | Ablations, backbone and efficiency studies | Partly (see below); the rest to do |
-| 10 | Demo (Streamlit or FastAPI + React) and report | To do |
+| 3 | Spatial Transformer branch | Done (`spatial_vit`) |
+| 4 | Temporal branch + cross-attention fusion | Done (`dual_branch`, needs the flow cache each session, works only with skip) |
+| 5 | Memory bank + L_recon, L_mem, L_compact | Done; **null result on Ped2** |
+| 6 | Training on all three datasets | **Partial.** Done: Ped2 (all models), Avenue U-Net, ShanghaiTech U-Net and spatial ViT (both evaluated). All planned Protocol A runs finished (Avenue U-Net and dual, ShanghaiTech U-Net, ViT and dual, all evaluated). Open: longer ShanghaiTech schedule, seeds |
+| 7 | Scoring + localization | Mostly done. `--localize` and `error_analysis.py` exist but are only lightly tested on real checkpoints |
+| 8 | Protocol B | **Partial.** ShanghaiTech U-Net and ViT evaluated zero-shot on Ped2 and Avenue. UCF-Crime pending. The dual model has now been evaluated too |
+| 9 | Ablations, backbone and efficiency studies | Not started (memory is already a null result) |
+| 10 | Demo and report | Not started |
 
-### Done
-
-- Repo, config system, Lightning training with automatic resume from Drive, Colab workflow, unit tests (65 expected).
-- Three datasets converted to one common format and verified (statistics in C2). Ped2 was verified earlier; the Avenue and ShanghaiTech previews (`results/preview_<ds>.png` on Drive) still need a visual check that the masks sit on the right objects.
-- Causal evaluation harness: frame AUC (causal and published-style), pixel AUC, time-to-detection with onset/arming rules, false alarms per hour, params/FLOPs/FPS, per-video table, curves, operating-point sweep.
-- Models: copy-last-frame baseline, U-Net, spatial ViT, dual-branch (spatial ViT + divided space-time temporal branch on optical flow + bidirectional cross-attention), memory bank, full-resolution skip decoder.
-- Diagnosis and fix of the "Transformers stuck at the copy baseline" problem (B3, finding 1).
-- Ped2 comparison of all models with the same recipe, plus the memory-bank control experiment.
-
-### Remaining (suggested order)
-
-1. **ShanghaiTech Protocol A:** train U-Net and spatial ViT (+skip) with `data.target_stride=16 train.max_epochs=10`, evaluate. The dual model needs a flow cache for about 315,000 frames (estimated 40 to 60 min per session): decide after the first two.
-2. **Avenue Protocol A:** U-Net and dual (+skip), 6 epochs, flow with `python -m vad.data.flow avenue`.
-3. **Protocol B:** ShanghaiTech-trained models evaluated zero-shot on Ped2 and Avenue (threshold fixed from ShanghaiTech). Then convert a subset of UCF-Crime test videos (frame stride chosen so effective fps is comparable) and evaluate on it. Run `scripts/error_analysis.py` on each of these runs and write up the error analysis (domain shift vs different definition of "anomaly").
-4. **Memory bank:** decide between (a) a quick test that zeroes the memory output at inference to see whether the decoder uses it at all, (b) weakening the skip path so the memory must carry more, (c) reporting the null result as an ablation. Tune the loss weights only if (a) shows the memory is used.
-5. **Ablations** (same recipe for all): spatial-only vs dual (have ViT+skip vs dual on Ped2), flow vs frame-difference input (`model.temporal_input`), cross-attention vs concatenation (not implemented), each loss term, skip on/off, clip length and resolution (efficiency study).
-6. **Backbone study** (ResNet-50 vs ViT vs Swin vs DINOv2 via timm): not implemented; the current ViT is written from scratch.
-7. **Seeds:** repeat the key runs with 2 to 3 seeds so we can state how big the noise is.
-8. **Localization figures:** run `--localize` on the best models (Ped2, Avenue, ShanghaiTech), choose qualitative examples (good and bad), and optionally add bounding boxes.
-9. **Literature comparison table** (published AUCs for MemAE, future-frame prediction, and the Transformer methods named in the proposal), clearly separating causal numbers from published-style per-video-normalized numbers.
-10. **Demo and report.**
+Next, in order: test a causal scene-adaptive score normalizer on saved ShanghaiTech scores (CPU only), error analysis on the Avenue Protocol B runs, the remaining Ped2 ablations (flow, fusion, loss terms), UCF-Crime subset, seeds, then the demo app and report. Housekeeping still open: look at `preview_avenue.png` and `preview_shanghaitech.png`, run `pytest` once and record the count, confirm the "fitted on N normal videos" line of the Avenue run.
 
 ### Open decisions
 
 - Reporting operating point (percentile and persistence) must be fixed on validation data before final numbers.
-- Whether to build the ShanghaiTech flow cache or use frame differences (`temporal_input=diff`) for large datasets.
+- Whether to train the ShanghaiTech model longer (more epochs or a smaller `target_stride`) now that the dual-model results are in. U-Net, ViT and dual all reach only causal AUC 0.66 to 0.68 there and detect 34 to 40 of 194 segments, so Protocol B starts from a weak source model whatever the architecture.
+- Whether to build the ShanghaiTech flow cache (estimated 40 to 60 min per session) or use frame differences (`temporal_input=diff`) for large datasets.
 - Frame rates: Ped2 10 fps is an assumption; ShanghaiTech test frames are folders of images, so 24 fps is an assumption (training videos report 24 or 25); Avenue 25 fps is read from the files. Delays in seconds inherit this.
 
-## B3. Results so far and deviations from the proposal
+## B3. Ped2 results and deviations from the proposal
+
+Avenue, ShanghaiTech and Protocol B results, with their findings, are in `docs/EXPERIMENT_LOG.md` (sections 3.1 to 3.4). Headline: the plain U-Net is at least as good as the Transformer models on Ped2, Avenue (Protocol B) and in most comparisons, with ShanghaiTech Protocol A a statistical tie (ViT 0.678 vs U-Net 0.662 causal AUC, one seed); zero-shot ShanghaiTech to Avenue matches in-domain AUC (0.882 vs 0.861, not a clean comparison) with far fewer false alarms; zero-shot to Ped2 detects nothing at the fixed threshold.
 
 All "_sa" runs: lr 1e-3, cosine schedule, 40 epochs unless noted. Test = 12 videos; delay is over the 5 genuine onsets; detection is 11/12 segments in every run except the old baseline (a separate earlier evaluation, reported as 12/12); false alarms are on about 32 s of normal footage (36 s for the old baseline).
 
@@ -195,26 +181,24 @@ Findings:
 - The spatial ViT is **written from scratch** (no pretrained weights); Swin and DINOv2 backbones are not wired yet.
 - "Cross-attention vs concatenation" ablation switch is not implemented.
 - Segment counts differ from the datasets' "event" counts (B1).
+- **L_recon** is implemented as an auxiliary decoder rebuilding the *last input frame* from the memory output (memory models only); the proposal (3.2) describes a reconstruction loss "on the current clip".
+- **Loss weights are untuned.** The proposal says lambda 1 to 3 are tuned on validation data; the memory runs used 0.1 / 0.0002 / 0.1 untouched.
+- **Mask / bounding box** from the thresholded error map (proposal 3.4) is not built; only heatmaps and pixel AUC.
+- **Baselines:** only copy-last-frame and U-Net are run by us. Autoencoder, MemAE and the Transformer methods of proposal chapter 2 appear only as published numbers (literature table, not yet written).
+- **Proposal inconsistency to fix in the report:** section 3.1 says patch errors are "normalized per video", while 3.3 says per-video normalisation is not used for time-to-detection. Our implementation follows 3.3 (statistics from source-dataset normal videos); per-video normalisation is only the published-style AUC.
 
 ## B4. Experiment log
 
-| Date | Who | run_name | What / config change | Frame AUC (micro causal) | Delay (genuine onsets) | False alarms | Notes |
-|---|---|---|---|---|---|---|---|
-| Nov 2026 | | ped2_unet_baseline | U-Net, 40 epochs, constant LR, lr 1e-4 | 0.870 | mean about 42 frames (before refresh) | 8 / 32 s | old baseline: under-trained, do not use in final tables |
-| Nov 2026 | | sanity_lr_scan | sanity_overfit, 32 clips, 600 steps, AMP | n/a | n/a | n/a | copy loss 0.00849. U-Net lr 1e-4 skill -0.03, 1e-3 +0.21. spatial_vit / dual_branch (no skip): skill about 0 at every lr up to 3e-3 |
-| Nov 2026 | | diagnose_floor | perfect change predicted only at 16x16 resolution | n/a | n/a | n/a | skill -0.004: token-only decoder cannot beat copy-last-frame (gradient loss is 97% of the loss) |
-| Nov 2026 | | sanity_skip_scan | model.skip=true, lr 1e-3, 32 clips | n/a | n/a | n/a | spatial_vit +0.354, dual_branch +0.418 (overfit test only) |
-| Nov 2026 | | ped2_unet_lr1e3_sa | U-Net, lr 1e-3, cosine, 40 epochs (best ckpt epoch 28) | 0.906 (macro 0.970) | mean 33.6, median 19 | 1 / 32 s | 1.9M params, 204 FPS. Fair baseline for all later tables |
-| Nov 2026 | | ped2_vit_skip_sa | spatial_vit, skip=true, head_init=small, lr 1e-3, cosine | 0.884 (macro 0.945) | mean 39.6, median 36 | 1 / 32 s | 7.2M params, 140 FPS |
-| Nov 2026 | | ped2_dual_skip_sa | dual_branch, skip=true, flow, head_init=small, lr 1e-3, cosine | 0.886 (macro 0.956) | mean 38.8, median 26 | 1 / 32 s | 11.7M params, 53 FPS. Single seed: differences of this size are within noise |
-| Nov 2026 | | ped2_dual_skip_mem_e15_sa | dual_branch, skip=true, memory=true (256 slots), cosine, 15 epochs, lambdas 0.1 / 0.0002 / 0.1 | 0.867 (macro 0.940) | mean 37.8, median 28 | 1 / 32 s | 12.1M params. Val skill +0.281 |
-| Nov 2026 | | ped2_dual_skip_e15_sa | same without memory (control), 15 epochs | 0.867 (macro 0.941) | mean 37.8, median 28 | 1 / 32 s | Val skill +0.279. Identical to the memory run: memory had no measurable effect |
-| Nov 2026 | | (data) avenue, shanghaitech | converted, packed, verified | n/a | n/a | n/a | statistics in C2 |
-| | | | | | | | |
+Moved to **`docs/EXPERIMENT_LOG.md`** (section 6 holds one row per run, including the Ped2 rows that used to be here). Add new runs there, from VS Code only.
 
 ## B5. Changelog
 
-- 30 Nov 2026: **Fixed an out-of-memory crash when training on ShanghaiTech** (`DataLoader worker ... killed by signal: Killed` in epoch 1, both the U-Net and ViT runs, no checkpoint saved). Cause: every training video kept up to 64 decoded frames in RAM, per worker; 330 videos x 2 workers exceeded Colab's 12.7 GB. `TrainClips` now uses a 12-frame cache (regression test added). Ped2 and Avenue were never affected (16 videos).
+- 2 Dec 2026: 20-epoch ShanghaiTech U-Net finished (val skill +0.108, causal AUC 0.658, 34/194): longer training does not improve detection, so R7 is closed as a negative result. Next idea: causal scene-adaptive score normalization (hypothesis, see log finding 9).
+- 2 Dec 2026: Protocol B for the dual model recorded (to Ped2 0.773, 0/12; to Avenue 0.869, 25/74). U-Net, ViT and dual all fail on Ped2 and the U-Net is best on Avenue: negative result for the transfer hypothesis. R4 done.
+- 2 Dec 2026: Recorded the Ped2 skip ablations (`ped2_dual_noskip_e15_sa`, `ped2_vit_skip_e15_sa`, `ped2_vit_noskip_e15_sa`): skip is required, no-skip models equal the copy-last-frame baseline, and causal micro AUC does not separate 15-epoch skip models from it on Ped2. R8 partly done (flow, fusion, loss terms remain). Protocol B for the dual model still pending.
+- 1 Dec 2026: Avenue dual and ShanghaiTech dual trained and evaluated (both tie the U-Net/ViT within noise); ShanghaiTech ViT Protocol A recorded. Protocol B for the dual model failed on a missing ShanghaiTech train flow (documented in the log gotchas, still to rerun). README, guide status and log updated; log table order fixed; remaining-work list extended to R15.
+- 30 Nov 2026: Added `docs/EXPERIMENT_LOG.md` as the single place for status, remaining work, results (Protocol A and B), definitions and Drive contents. First Avenue and ShanghaiTech results and the first Protocol B runs (ShanghaiTech U-Net and ViT to Ped2 and Avenue) are recorded there. B2 and B4 of this guide now point to it.
+- 30 Nov 2026: **Fixed a probable out-of-memory crash when training on ShanghaiTech** (`DataLoader worker ... killed by signal: Killed` in epoch 1, both the U-Net and ViT runs, no checkpoint saved). Suspected cause (not confirmed on a real machine): every training video kept up to 64 decoded frames in RAM, per worker; 330 videos x 2 workers would exceed Colab's 12.7 GB. Both ShanghaiTech runs finished after the fix. `TrainClips` now uses a 12-frame cache (regression test added). Ped2 and Avenue were never affected (16 videos).
 - 30 Nov 2026: Merged a teammate's contributions: heatmap panels (`evaluate.py --localize`, `vad/eval/plots.py`) and the Protocol B error-analysis tool (`vad/eval/error_analysis.py`, `scripts/error_analysis.py`), plus `myvenv/` in `.gitignore`. Changes on merge: localization panels are now written video by video (keeps RAM flat on ShanghaiTech instead of holding every video's error maps); error analysis reuses `alarm_signal` so its alarm rule cannot drift from the evaluation; fixed an inconsistent expected value in `test_localization_plot_is_score_selected_and_writes_png` (the function was right, the test was wrong). Neither feature has been run on a real checkpoint yet.
 - 29 Nov 2026: Merged the former HANDOVER.md into `docs/PROJECT_GUIDE.md` (Parts A and B) and rewrote the README. Avenue and ShanghaiTech converted and packed. Phase 5 memory bank trained once on Ped2 (no effect); control run added. Ped2 comparison of all models completed.
 - Nov 2026 (Phase 5): `vad/models/memory.py` (sparse-addressing memory bank), L_recon / L_mem / L_compact, `model.memory`, `train.lambda_*`.
@@ -232,7 +216,8 @@ Findings:
 | File | Contents |
 |---|---|
 | `README.md` | Short overview, status, quick start |
-| `docs/PROJECT_GUIDE.md` | This file: how to work on the project, current state and results, reference for every file |
+| `docs/PROJECT_GUIDE.md` | This file: how to work on the project, definitions, Ped2 results, deviations, reference for every file |
+| `docs/EXPERIMENT_LOG.md` | Status by phase, remaining work, all results (Protocol A and B), findings, run log, Drive contents. Update after every run |
 | `train.py` | Training entry point. Builds data loaders and the Lightning module, keeps `last.ckpt` plus the best checkpoint (by `val/loss`) in `checkpoints/<run_name>/`, resumes automatically when the folder already has `last.ckpt`. `--smoke` runs 2 epochs on dummy data. Prints the final `val/skill` and warns if it is below 0.05 |
 | `configs/default.yaml` | Every setting (C8) |
 | `requirements.txt` | torch, torchvision, pytorch-lightning, omegaconf, timm, opencv-python-headless, albumentations, scikit-learn, torchmetrics, scipy, tensorboard, tqdm, pytest, matplotlib |
@@ -410,7 +395,7 @@ The console output ends with a `RESULTS` block; that block is what to paste when
 
 ## C7. Tests
 
-`python -m pytest -q tests` (about 75 s on Colab; about 69 expected after the error-analysis and cache tests were added: pytest prints the exact number, update this line when you run it). All use synthetic data.
+`python -m pytest -q tests` (about 75 s on Colab; the files hold 67 test functions plus parametrised cases, so about 70 are expected, but only 61 were confirmed on Colab: pytest prints the exact number, update this line when you run it). All use synthetic data.
 
 | File | Covers |
 |---|---|
@@ -466,13 +451,13 @@ Run them before every push. The four memory-bank tests were added after the last
 
 | Folder | What is in it |
 |---|---|
-| `archives/` | `ped2_processed.tar`, `avenue_processed.tar` (0.90 GB), `shanghaitech_processed.tar` (8.14 GB) |
+| `archives/` | `ped2_processed.tar`, `avenue_processed.tar` (0.90 GB), `shanghaitech_processed.tar` (8.14 GB). Needed every session (`prepare unpack`) |
 | `raw/` | Original downloads: `Avenue_Dataset.zip`, `ground_truth_demo.zip`, `splits.zip` (ShanghaiTech, about 7 GB). Safe to delete once the processed tars exist |
-| `checkpoints/` | One folder per run (`ped2_unet_lr1e3_sa`, `ped2_vit_skip_sa`, `ped2_dual_skip_sa`, `ped2_dual_skip_e15_sa`, `ped2_dual_skip_mem_e15_sa`, and older superseded runs). Each has `last.ckpt` and the best checkpoint |
+| `checkpoints/` | One folder per run: Ped2 (`ped2_dummy`, `ped2_dual`, `ped2_dual_skip_*`, `ped2_unet_*`, `ped2_vit_*`), `avenue_unet_e6_sa`, `sht_unet_s16_e10_sa`, `sht_vit_skip_s16_e10_sa`. Each has `last.ckpt` and the best checkpoint (e.g. `epoch=9-step=9710.ckpt`). Never commit them. Add a `checkpoints/README.txt` mapping each checkpoint to its git commit and exact train command, since code and config must match to reload it |
 | `logs/` | TensorBoard logs |
-| `results/` | `eval/<run>_<source>_to_<target>/` evaluation folders and `preview_<dataset>.png` |
+| `results/` | `eval/<run>_<source>_to_<target>/` evaluation folders (the source of truth for every table in the log) and `preview_<dataset>.png` |
 
-Drive space is limited (15 GB free tier, counted against the folder owner): the three processed tars are about 9 GB, and dual-branch checkpoints are large, so prune old checkpoints and delete `raw/` once the tars exist.
+Drive space: about 23 GB of 400 GB was in use when last checked, so space is no longer a concern and `raw/` does not need deleting (keep the download links in the README anyway). Files in the shared folder count against the owner's quota.
 
 Local disk (`/content/data`, lost when the session ends): `raw/`, `processed/<dataset>/`, `flow/<dataset>/`.
 

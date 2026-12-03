@@ -1,256 +1,290 @@
-"""Interactive, causal anomaly-detection demo.
+"""Interactive, causal anomaly-detection demo (Streamlit).
 
 Run from the repository root after installing requirements::
 
     streamlit run app.py
 
-Before presenting results, copy ``config.example.py`` to ``config.py`` and fill in the
-checkpoint and the matching evaluation folder.  The app intentionally will not invent a threshold:
-it loads the normalizer and threshold frozen by ``scripts/evaluate.py`` for that checkpoint.
+The app uses the checkpoint in ``checkpoint/`` and the matching ``evals/<run>/`` folder written by ``scripts/evaluate.py``
+(or the paths in ``config.py`` / the sidebar). It never invents a threshold: the normalizer, threshold, smoothing and
+persistence are the ones frozen by ``evaluate.py`` for that checkpoint. Inference code lives in ``vad/inference.py``.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
 from pathlib import Path
 
-import cv2
+import altair as alt
 import numpy as np
+import pandas as pd
 import streamlit as st
-import torch
-from omegaconf import OmegaConf
 
-from vad.data.common import clip_frame_indices
-from vad.data.flow import farneback, small_gray
-from vad.eval.scoring import Normalizer, alarm_signal, causal_smooth, patch_pool, topk_mean
-from vad.models import build_model
+from vad.inference import (alarm_segments, analyze, decode_video, heat_scale, load_deployment as _load_deployment,  # noqa: F401
+                           predictor_state_dict, render, validate_artifacts)
+
+ROOT = Path(__file__).resolve().parent
+KINDS = [("orig", "Uploaded frame"), ("pred", "Predicted from the past"), ("heat", "Error heatmap"), ("overlay", "Localisation (box while alarm)")]
+
+CSS = """
+<style>
+.block-container{padding-top:2.2rem;max-width:1200px}
+.kpi{border:1px solid rgba(128,128,128,.28);border-radius:14px;padding:14px 16px;background:rgba(128,128,128,.07);height:100%}
+.kpi small{opacity:.7;display:block}.kpi b{font-size:1.5rem;display:block;line-height:1.3}.kpi span{font-size:.8rem;opacity:.7}
+.kpi.alarm{border-color:#c8553d;background:rgba(200,85,61,.12)}.kpi.alarm b{color:#e0674d}
+.kpi.clear b{color:#2e9f72}
+.pill{display:inline-block;padding:3px 12px;border-radius:999px;font-weight:700;font-size:.78rem;letter-spacing:.03em;background:rgba(128,128,128,.2)}
+.pill.alarm{background:#c8553d;color:#fff}.pill.ok{background:rgba(46,159,114,.2);color:#2e9f72}
+.note{border-left:3px solid #4b86b8;padding:2px 0 2px 12px;margin:10px 0}.note.neg{border-color:#c8553d}
+footer{visibility:hidden}
+</style>
+"""
 
 
+# ------------------------------------------------------------------ configuration
 def deployment_defaults():
-    """Read optional untracked local settings, otherwise leave conspicuous required placeholders."""
+    """Optional local settings from config.py (ignored if its paths do not exist), else the first checkpoint and eval folder in this repo."""
+    checkpoint = eval_dir = ""
+    label, max_frames = "", 300
     try:
         import config
-        checkpoint = config.FINAL_CHECKPOINT_PATH
-        eval_dir = config.FINAL_EVAL_DIR
-        label = config.MODEL_LABEL
-        max_frames = config.MAX_VIDEO_FRAMES
+        label = getattr(config, "MODEL_LABEL", "")
+        max_frames = int(getattr(config, "MAX_VIDEO_FRAMES", 300))
+        if Path(config.FINAL_CHECKPOINT_PATH).is_file() and Path(config.FINAL_EVAL_DIR).is_dir():
+            checkpoint, eval_dir = config.FINAL_CHECKPOINT_PATH, config.FINAL_EVAL_DIR
     except ImportError:
-        checkpoint, eval_dir = "", ""
-        label, max_frames = "Final model pending selection", 300
-    return {
-        "checkpoint": os.getenv("VAD_DEMO_CHECKPOINT", checkpoint),
-        "eval_dir": os.getenv("VAD_DEMO_EVAL_DIR", eval_dir),
-        "label": label,
-        "max_frames": int(max_frames),
-    }
-
-
-def validate_artifacts(checkpoint: str, eval_dir: str):
-    """Return user-actionable errors before loading a potentially large model."""
-    errors = []
-    ckpt, result = Path(checkpoint), Path(eval_dir)
-    if not checkpoint or not ckpt.is_file():
-        errors.append("Select the final `.ckpt` file.")
-    if not eval_dir or not result.is_dir():
-        errors.append("Select the matching evaluation-results folder.")
-    elif not (result / "normalizer.json").is_file() or not (result / "metrics.json").is_file():
-        errors.append("The evaluation folder must contain `normalizer.json` and `metrics.json` from `evaluate.py`.")
-    return errors
-
-
-def predictor_state_dict(checkpoint_state: dict):
-    """Extract raw predictor weights from this project's Lightning checkpoints.
-
-    ``train.py`` saves a VADLitModule, whose model weights are named ``model.<layer>``.  The demo
-    instantiates the predictor directly, so it must remove that wrapper prefix before strict loading.
-    """
-    state = checkpoint_state["state_dict"]
-    keys = list(state)
-    if keys and all(k.startswith("model.") for k in keys):
-        return {k[len("model."):]: value for k, value in state.items()}
-    if any(k.startswith("model.") for k in keys):
-        raise ValueError("Checkpoint has a mixed Lightning/raw state_dict; it cannot be loaded safely.")
-    return state
+        pass
+    checkpoint, eval_dir = os.getenv("VAD_DEMO_CHECKPOINT", checkpoint), os.getenv("VAD_DEMO_EVAL_DIR", eval_dir)
+    if not (checkpoint and eval_dir):
+        ckpts = sorted((ROOT / "checkpoint").glob("*.ckpt"))
+        evals = sorted(p for p in (ROOT / "evals").glob("*") if (p / "metrics.json").is_file())
+        if ckpts and evals:
+            checkpoint, eval_dir = str(ckpts[0]), str(evals[0])
+    if not label and eval_dir:
+        label = Path(eval_dir).name.split("_to_")[0]
+    return {"checkpoint": checkpoint, "eval_dir": eval_dir, "label": label or "Model", "max_frames": max_frames}
 
 
 @st.cache_resource(show_spinner="Loading the selected checkpoint…")
-def load_deployment(checkpoint: str, eval_dir: str):
-    """Load a trusted project checkpoint and its pre-fitted, fixed operating point."""
-    ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
-    cfg = OmegaConf.create(ck["hyper_parameters"]["cfg"])
-    model = build_model(cfg)
-    model.load_state_dict(predictor_state_dict(ck))
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model.to(device).eval()
-    result = Path(eval_dir)
-    metrics = json.loads((result / "metrics.json").read_text())
-    return model, cfg, Normalizer.load(result / "normalizer.json"), metrics, device
+def load_deployment(checkpoint: str, eval_dir: str, label: str):
+    return _load_deployment(checkpoint, eval_dir, label)
 
 
-def decode_upload(upload, max_frames: int):
-    """Decode an uploaded video into BGR frames, retaining only the configurable demo limit."""
+# ------------------------------------------------------------------ analysis (cached, so moving the slider never re-scores)
+def run_analysis(upload, dep, max_frames: int):
+    key = (hashlib.sha1(upload.getvalue()).hexdigest(), str(dep.checkpoint), int(max_frames))
+    if st.session_state.get("analysis_key") == key:
+        return st.session_state["analysis"]
     suffix = Path(upload.name).suffix or ".mp4"
     tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
     try:
         tmp.write(upload.getvalue())
         tmp.close()
-        cap = cv2.VideoCapture(tmp.name)
-        if not cap.isOpened():
-            raise ValueError("OpenCV could not read this video. Try MP4/H.264.")
-        fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
-        frames = []
-        while len(frames) < max_frames:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            frames.append(frame)
-        cap.release()
-        if len(frames) < 2:
-            raise ValueError("The video needs at least two readable frames.")
-        return frames, fps
+        frames, fps, size, total = decode_video(tmp.name, max_frames)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
+    bar = st.progress(0, text="Scoring frame by frame…")
+    a = analyze(frames, fps, dep, source_size=size,
+                progress=lambda d, n: bar.progress(d / n, text=f"Scored frame {d}/{n}"))
+    bar.empty()
+    result = dict(a=a, scale=heat_scale(a.err, a.armed), segments=alarm_segments(a.alarm), total=total, name=upload.name)
+    st.session_state.update(analysis_key=key, analysis=result,
+                            frame_i=result["segments"][0][0] if result["segments"] else min(dep.clip_len, len(a.score) - 1))
+    return result
 
 
-def model_frame(bgr: np.ndarray, size: int) -> np.ndarray:
-    """BGR OpenCV frame -> RGB model tensor layout [3,H,W], values in [0,1]."""
-    if bgr.shape[:2] != (size, size):
-        bgr = cv2.resize(bgr, (size, size), interpolation=cv2.INTER_AREA)
-    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).astype(np.float32) / 255.0
-
-
-def clip_flow(frames, indices, size: int) -> np.ndarray:
-    """Online Farneback flow for one causal clip; repeated padded frames retain zero flow."""
-    out = np.zeros((len(indices) - 1, 2, size, size), np.float32)
-    for k, (a, b) in enumerate(zip(indices[:-1], indices[1:])):
-        if b == a + 1:
-            out[k] = farneback(small_gray(frames[a], size), small_gray(frames[b], size))
-    return out
-
-
-@torch.no_grad()
-def score_video(frames, deployment):
-    """Run causal, frame-by-frame inference using the trained model's own saved configuration."""
-    model, cfg, normalizer, metrics, device = deployment
-    dc, ec = cfg.data, metrics["eval_cfg"]
-    use_flow = cfg.model.name == "dual_branch" and cfg.model.temporal_input in ("flow", "both")
-    raw_scores, predictions, error_maps = [], [], []
-    progress = st.progress(0, text="Scoring uploaded video…")
-    for t, target_bgr in enumerate(frames):
-        indices = clip_frame_indices(t, dc.clip_len, len(frames))
-        clip = torch.from_numpy(np.stack([model_frame(frames[i], dc.img_size) for i in indices])).unsqueeze(0).to(device)
-        flow = None
-        if use_flow:
-            flow = torch.from_numpy(clip_flow(frames, indices, dc.flow_size)).unsqueeze(0).to(device)
-        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
-            pred = model(clip, flow)
-        target = torch.from_numpy(model_frame(target_bgr, dc.img_size)).to(device)
-        err = (pred[0].float() - target.float()).pow(2).mean(0).cpu().numpy()
-        raw_scores.append(float(topk_mean(patch_pool(err[None], ec["patch"]), ec["topk"])[0]))
-        predictions.append(pred[0].float().clamp(0, 1).cpu().numpy())
-        error_maps.append(err)
-        progress.progress((t + 1) / len(frames), text=f"Scored frame {t + 1}/{len(frames)}")
-    progress.empty()
-    scores = causal_smooth(normalizer(raw_scores), int(ec["smooth"]))
-    alarms = alarm_signal(scores, float(metrics["threshold"]), int(ec["min_consecutive"]))
-    alarms[:dc.clip_len] = False  # the detector is not armed while its history is replicate-padded
-    return np.asarray(raw_scores), scores, alarms, np.stack(predictions), np.stack(error_maps)
-
-
-def show_help():
-    with st.expander("How to configure and run this demo", expanded=False):
-        st.markdown("""
-1. Select one final checkpoint only after the experiment comparison is complete.
-2. Run `scripts/evaluate.py` for that exact checkpoint. Keep its `normalizer.json` and `metrics.json` together.
-3. Copy `config.example.py` to `config.py`, then fill in the two required absolute paths; or supply
-   `VAD_DEMO_CHECKPOINT` and `VAD_DEMO_EVAL_DIR` environment variables.
-4. Install the project requirements and start the app with `streamlit run app.py`.
-
-The demo never fits a threshold to an uploaded video. It applies the source-dataset normalizer, causal smoothing,
-threshold and persistence rule saved during evaluation. Early frames are shown as *warming up* because their input
-history contains replicate padding. Uploaded footage is for demonstration only; it is not a validated benchmark.
-        """)
-
-
-def main():
-    st.set_page_config(page_title="Crowd Anomaly Detection", page_icon="🎥", layout="wide")
-    defaults = deployment_defaults()
-    st.title("Causal Crowd Anomaly Detection")
-    st.caption("Next-frame prediction, causal anomaly scoring, alarm state, and pixel-level prediction-error localization.")
-    show_help()
-
-    with st.sidebar:
-        st.header("Deployment settings")
-        st.caption("Replace placeholders only after selecting the final evaluated model.")
-        label = st.text_input("Model label", value=defaults["label"])
-        checkpoint = st.text_input("Final checkpoint path *", value=defaults["checkpoint"], placeholder="/absolute/path/to/best.ckpt")
-        eval_dir = st.text_input("Matching evaluation folder *", value=defaults["eval_dir"], placeholder="/absolute/path/to/results/eval/final_run")
-        max_frames = st.number_input("Maximum uploaded frames", min_value=20, max_value=2000,
-                                     value=defaults["max_frames"], step=10)
-    errors = validate_artifacts(checkpoint, eval_dir)
-    if errors:
-        st.warning("Demo configuration is pending:\n\n" + "\n".join(f"- {e}" for e in errors))
-        st.info("Set the required checkpoint and evaluation folder in the sidebar or `config.py`, then rerun.")
-        return
-
+# ------------------------------------------------------------------ small UI helpers
+def stretch(fn, *args, **kw):
+    """Call a Streamlit widget with full-width layout on both old (use_container_width) and new (width='stretch') versions."""
     try:
-        deployment = load_deployment(checkpoint, eval_dir)
-    except Exception as exc:
-        st.error(f"Could not load the selected deployment artifacts: {exc}")
-        return
-    _, cfg, _, metrics, device = deployment
-    st.success(f"Ready: {label} · {cfg.model.name} · {cfg.data.img_size}px · {device.type.upper()}")
-    details, operating_point = st.columns([2, 1])
-    with details:
-        st.caption("Upload a short video to inspect causal anomaly scores and prediction-error localization.")
-    with operating_point:
-        st.caption(f"Threshold {metrics['threshold']:.3f} · smooth {metrics['eval_cfg']['smooth']} · "
-                   f"persistence {metrics['eval_cfg']['min_consecutive']}")
-    st.divider()
+        return fn(*args, width="stretch", **kw)
+    except TypeError:
+        return fn(*args, use_container_width=True, **kw)
 
-    upload = st.file_uploader("Upload a short crowd video", type=["mp4", "avi", "mov", "mkv"])
+
+def kpi(col, cls, label, big, sub):
+    col.markdown(f'<div class="kpi {cls}"><small>{label}</small><b>{big}</b><span>{sub}</span></div>', unsafe_allow_html=True)
+
+
+def score_chart(a, dep, segments, cur):
+    n = len(a.score)
+    df = pd.DataFrame({"frame": np.arange(n), "time_s": np.arange(n) / a.fps, "score": a.score})
+    x = alt.X("frame:Q", title=f"frame  ({n / a.fps:.1f} s at {a.fps:.1f} fps)", scale=alt.Scale(domain=[0, max(n - 1, 1)]))
+    layers = []
+    warm = pd.DataFrame({"s": [0], "e": [dep.clip_len]})
+    layers.append(alt.Chart(warm).mark_rect(color="gray", opacity=0.18).encode(x="s:Q", x2="e:Q"))
+    if segments:
+        bands = pd.DataFrame({"s": [s for s, _ in segments], "e": [e + 1 for _, e in segments]})
+        layers.append(alt.Chart(bands).mark_rect(color="#c8553d", opacity=0.22).encode(x="s:Q", x2="e:Q"))
+    layers.append(alt.Chart(df).mark_line(color="#4b86b8", strokeWidth=2).encode(
+        x=x, y=alt.Y("score:Q", title="causal anomaly score"),
+        tooltip=[alt.Tooltip("frame:Q"), alt.Tooltip("time_s:Q", format=".2f", title="seconds"), alt.Tooltip("score:Q", format=".2f")]))
+    layers.append(alt.Chart(pd.DataFrame({"y": [dep.threshold]})).mark_rule(color="#c8553d", strokeDash=[6, 4], strokeWidth=1.6).encode(y="y:Q"))
+    layers.append(alt.Chart(pd.DataFrame({"x": [cur]})).mark_rule(color="#888", strokeWidth=1.5).encode(x="x:Q"))
+    return alt.layer(*layers).properties(height=260)
+
+
+def jump(frame: int):
+    st.session_state.frame_i = frame
+
+
+# ------------------------------------------------------------------ tabs
+def tab_analyse(dep, max_frames):
+    st.caption("Upload a short clip. Each frame is predicted from the frames before it; where the prediction is badly wrong, something unusual is happening. "
+               "Scores use only past frames, so an alarm could have been raised live.")
+    upload = st.file_uploader("Upload a short crowd video", type=["mp4", "avi", "mov", "mkv"], help="MP4 (H.264) works best. Processed on this machine.")
     if upload is None:
-        st.info("Choose a video to begin analysis. Scores use only frames that occur before the frame being evaluated.")
+        st.info("Choose a video to begin. The threshold is fixed from normal validation footage and is never fitted to your upload.")
         return
     try:
-        frames, fps = decode_upload(upload, int(max_frames))
-        raw, scores, alarms, predictions, maps = score_video(frames, deployment)
+        res = run_analysis(upload, dep, int(max_frames))
     except Exception as exc:
         st.error(f"Could not analyse the video: {exc}")
         return
+    a, segs = res["a"], res["segments"]
+    n = len(a.score)
+    if res["total"] and res["total"] > n:
+        st.warning(f"Only the first {n} of {res['total']} frames were analysed (the 'Maximum uploaded frames' limit in the sidebar).")
 
-    armed = np.arange(len(frames)) >= cfg.data.clip_len
-    st.subheader("Analysis dashboard")
-    a, b, c, d = st.columns(4)
-    a.metric("Frames analysed", len(frames))
-    b.metric("Alarms after warm-up", int(alarms.sum()))
-    c.metric("Peak causal score", f"{scores.max():.2f}")
-    d.metric("Video FPS", f"{fps:.1f}" if fps else "unknown")
+    peak = int(np.argmax(np.where(a.armed, a.score, -np.inf)))
+    c1, c2, c3, c4 = st.columns(4)
+    if segs:
+        kpi(c1, "alarm", "Verdict", "Alarm raised", f"{len(segs)} event(s), {int(a.alarm.sum())} frames above threshold")
+        kpi(c2, "", "First alarm", f"{segs[0][0] / a.fps:.2f} s", f"frame {segs[0][0]}")
+    else:
+        kpi(c1, "clear", "Verdict", "No alarm", "under the fixed operating point")
+        kpi(c2, "", "First alarm", "n/a", "nothing to report")
+    kpi(c3, "", "Peak score", f"{a.score[peak]:.2f}", f"frame {peak} · threshold {dep.threshold:.2f}")
+    kpi(c4, "", "Analysed", f"{n} frames", f"{n / a.fps:.1f} s at {a.fps:.1f} fps")
+    st.write("")
+
     score_tab, frame_tab = st.tabs(["Score timeline", "Frame inspector"])
+    cur = int(st.session_state.get("frame_i", 0))
     with score_tab:
-        st.caption("The orange threshold line is fixed from normal validation footage; it is not fitted to this upload.")
-        chart = {"causal score": scores, "threshold": np.full(len(scores), metrics["threshold"], np.float32)}
-        st.line_chart(chart)
-        if alarms.any():
-            st.success(f"Alarm raised at frame {int(np.flatnonzero(alarms)[0])}; {int(alarms.sum())} frame(s) are above the fixed rule.")
-        else:
-            st.info("No alarm was raised under the fixed operating point.")
+        st.caption("Dashed line: fixed alarm threshold. Red bands: alarm on. Grey band: warm-up (history is padded, no alarm). Grey vertical line: the frame shown in the inspector.")
+        stretch(st.altair_chart, score_chart(a, dep, segs, min(cur, n - 1)))
+        if segs:
+            st.markdown("**Alarm events** (jump to that frame in the inspector)")
+            cols = st.columns(min(len(segs), 4))
+            for i, (s, e) in enumerate(segs[:8]):
+                cols[i % len(cols)].button(f"{s / a.fps:.2f} s · {(e - s + 1) / a.fps:.1f} s long · peak {a.score[s:e + 1].max():.1f}",
+                                           key=f"ev{i}", on_click=jump, args=(s,))
+        export = pd.DataFrame({"frame": np.arange(n), "time_s": np.round(np.arange(n) / a.fps, 3), "armed": a.armed.astype(int),
+                               "raw_topk_error": a.raw, "causal_score": np.round(a.score, 4), "alarm": a.alarm.astype(int)})
+        st.download_button("Download scores (CSV)", export.to_csv(index=False), file_name=f"{Path(res['name']).stem}_scores.csv", mime="text/csv")
     with frame_tab:
-        st.caption("Compare the uploaded frame, its next-frame prediction, and the corresponding pixel-level error.")
-        frame_i = st.slider("Inspect frame", min_value=0, max_value=len(frames) - 1,
-                            value=min(len(frames) - 1, cfg.data.clip_len))
-        status = "WARMING UP" if not armed[frame_i] else ("ALARM" if alarms[frame_i] else "monitoring")
-        st.subheader(f"Frame {frame_i}: {status} · score {scores[frame_i]:.2f}")
-        target_rgb = cv2.cvtColor(cv2.resize(frames[frame_i], (cfg.data.img_size, cfg.data.img_size)), cv2.COLOR_BGR2RGB)
-        pred_rgb = (predictions[frame_i].transpose(1, 2, 0) * 255).astype(np.uint8)
-        vmax = max(float(np.percentile(maps, 99)), 1e-8)
-        one, two, three = st.columns(3)
-        one.image(target_rgb, caption="Uploaded frame", use_container_width=True)
-        two.image(pred_rgb, caption="Predicted next frame", use_container_width=True)
-        three.image(np.clip(maps[frame_i] / vmax, 0, 1), caption="Prediction-error heatmap", clamp=True,
-                    use_container_width=True)
-        st.caption("Heatmaps show squared RGB prediction error. They are not ground-truth masks or safety alerts.")
+        nav = st.columns([1, 1, 6])
+        nav[0].button("‹ Prev", on_click=jump, args=(max(cur - 1, 0),), disabled=cur <= 0)
+        nav[1].button("Next ›", on_click=jump, args=(min(cur + 1, n - 1),), disabled=cur >= n - 1)
+        frame_i = st.slider("Inspect frame", 0, n - 1, key="frame_i")
+        state = "WARMING UP" if not a.armed[frame_i] else ("ALARM" if a.alarm[frame_i] else "monitoring")
+        cls = "alarm" if state == "ALARM" else ("ok" if state == "monitoring" else "")
+        st.markdown(f'<span class="pill {cls}">{state}</span> &nbsp; frame {frame_i} · {frame_i / a.fps:.2f} s · score {a.score[frame_i]:.2f} (threshold {dep.threshold:.2f})',
+                    unsafe_allow_html=True)
+        cols = st.columns(4)
+        for col, (kind, caption) in zip(cols, KINDS):
+            stretch(col.image, render(a, frame_i, kind, res["scale"], size=336), caption=caption)
+        st.caption("Heat is squared prediction error on one colour scale for the whole video. It shows where the model was surprised; it is not a ground-truth mask and not a safety alert. "
+                   "The box is a heuristic (connected region around the error peak).")
+
+
+def tab_model(dep):
+    m = dep.metrics
+    d, eff, op = m["detection"]["tol_0"], m.get("efficiency") or {}, m["eval_cfg"]
+    st.subheader(dep.label)
+    st.caption(f"Architecture `{dep.cfg.model.name}` · {dep.cfg.data.img_size}px · clips of {dep.clip_len} frames · running on {dep.device.type.upper()}")
+    a, b, c, dd = st.columns(4)
+    a.metric("Parameters", f"{(eff.get('params') or 0) / 1e6:.2f} M")
+    b.metric("Benchmark speed", f"{eff.get('fps') or 0:.0f} FPS")
+    c.metric("Latency", f"{eff.get('latency_ms') or 0:.1f} ms")
+    dd.metric("Alarm threshold", f"{dep.threshold:.3f}")
+    st.markdown("**Frozen operating point** (fitted by `evaluate.py` on normal held-out source video; never fitted to an upload): "
+                f"score = mean of top-{op['topk']} patch errors ({op['patch']} px), causal smoothing {op['smooth']} frames, persistence {op['min_consecutive']} frame(s), "
+                f"threshold = {op['thr_percentile']}th percentile of normal scores.")
+    st.markdown(f"**Measured performance** · Protocol {'A' if m['source'] == m['target'] else 'B'}: trained on `{m['source']}`, tested on `{m['target']}` ({m['n_videos']} videos, single seed)")
+    a, b, c, dd, ee = st.columns(5)
+    a.metric("Causal AUC (micro)", f"{m['frame_auc_micro_causal']:.3f}")
+    b.metric("Causal AUC (macro)", f"{m['frame_auc_macro_causal']:.3f}")
+    c.metric("Segments detected", f"{d['n_detected']} / {d['n_segments']}")
+    dd.metric("Median delay", f"{d['delay_frames_median']:.0f} frames")
+    ee.metric("False alarms", f"{d['n_false_alarms']} ({d['false_alarms_per_hour']:.0f}/h)")
+    if d["n_detected"] < d["n_segments"] / 2:
+        st.markdown(f'<div class="note neg"><b>Read this honestly:</b> at its fixed, conservative threshold this checkpoint detects fewer than half of the annotated segments '
+                    f'({d["n_detected"]} of {d["n_segments"]}). The score ranks frames better than it triggers alarms. Expect misses on subtle anomalies; treat the demo as an illustration of the method, '
+                    f'not a certified detector.</div>', unsafe_allow_html=True)
+
+
+def tab_results():
+    p = ROOT / "results" / "experiments.json"
+    if not p.is_file():
+        st.info("No results found. Run `python scripts/collect_results.py` to build them from the evaluation folders.")
+        return
+    runs = [r for r in json.loads(p.read_text()) if r["in_report"]]
+    st.caption("Built by `scripts/collect_results.py` from the real `metrics.json` of each run. Single seed: differences below about 0.02 AUC are noise. "
+               "The copy-last-frame row needs no model; a model that does not beat it learned nothing useful.")
+    for title, proto, tgt in (("Protocol A · Ped2", "A", "ped2"), ("Protocol A · ShanghaiTech", "A", "shanghaitech"), ("Protocol B · zero-shot ShanghaiTech to Avenue", "B", "avenue")):
+        sel = sorted((r for r in runs if r["protocol"] == proto and r["target"] == tgt), key=lambda r: -r["auc_micro"])
+        if not sel:
+            continue
+        st.markdown(f"**{title}**")
+        df = pd.DataFrame([{"Model": r["label"], "AUC micro": r["auc_micro"], "AUC macro": r["auc_macro"], "Detected": f"{r['n_detected']}/{r['n_segments']}",
+                            "Delay mean (frames)": r["delay_mean"], "False alarms/h": r["fa_per_hour"], "Params (M)": r["params_m"], "FPS": r["fps"]} for r in sel])
+        stretch(st.dataframe, df.style.format({"AUC micro": "{:.3f}", "AUC macro": "{:.3f}", "Delay mean (frames)": "{:.1f}", "False alarms/h": "{:.0f}",
+                                               "Params (M)": "{:.2f}", "FPS": "{:.0f}"}, na_rep="n/a"), hide_index=True)
+    st.markdown("**Key findings**")
+    st.markdown('<div class="note"><b>The skip path is what makes the Transformers learn.</b> Without it, the ViT and dual-branch models reproduce the copy-last-frame baseline exactly. '
+                'This deviation from the proposal is disclosed.</div>'
+                '<div class="note neg"><b>No architecture clearly wins.</b> The 1.9 M-parameter U-Net matches or beats the larger Transformers on Ped2; on ShanghaiTech all are within noise.</div>'
+                '<div class="note neg"><b>Scene-aware normalisation did not help.</b> Per-scene z-scoring left AUC unchanged and detected fewer segments than the global score at every matched false-alarm budget. '
+                '</div>', unsafe_allow_html=True)
+    figs = sorted((ROOT / "results" / "figures").glob("*.png"))
+    for i in range(0, len(figs), 2):
+        cols = st.columns(2)
+        for col, f in zip(cols, figs[i:i + 2]):
+            stretch(col.image, str(f), caption=f.stem.replace("_", " "))
+
+
+# ------------------------------------------------------------------ main
+def main():
+    st.set_page_config(page_title="Crowd Anomaly Detection", page_icon="🎥", layout="wide")
+    st.markdown(CSS, unsafe_allow_html=True)
+    defaults = deployment_defaults()
+    st.title("Causal Crowd Anomaly Detection")
+    st.caption("Next-frame prediction, causal anomaly scoring, alarm state and prediction-error localisation. Flags unusual regions, never individuals; alerts need human review.")
+
+    with st.sidebar:
+        st.header("Deployment settings")
+        st.caption("Pre-filled from this repository. Change only after selecting another evaluated model.")
+        label = st.text_input("Model label", value=defaults["label"])
+        checkpoint = st.text_input("Checkpoint path *", value=defaults["checkpoint"], placeholder="/absolute/path/to/best.ckpt")
+        eval_dir = st.text_input("Matching evaluation folder *", value=defaults["eval_dir"], placeholder="/absolute/path/to/results/eval/final_run")
+        max_frames = st.number_input("Maximum uploaded frames", min_value=20, max_value=2000, value=defaults["max_frames"], step=10)
+        with st.expander("How this demo works"):
+            st.markdown("""
+The demo never fits a threshold to an uploaded video. It applies the source-dataset normaliser, causal smoothing, threshold and persistence rule saved by `scripts/evaluate.py` for the exact checkpoint.
+Early frames show *warming up* because their input history is replicate-padded. Uploaded footage is for demonstration only; it is not a validated benchmark.
+Run `scripts/evaluate.py` for any new checkpoint and point the two paths above at it.
+            """)
+    errors = validate_artifacts(checkpoint, eval_dir)
+    if errors:
+        st.warning("Demo configuration is pending:\n\n" + "\n".join(f"- {e}" for e in errors))
+        st.info("Put the `.ckpt` in `checkpoint/` and its evaluation folder in `evals/`, or fill in the sidebar, then rerun.")
+        return
+    try:
+        dep = load_deployment(checkpoint, eval_dir, label)
+    except Exception as exc:
+        st.error(f"Could not load the selected deployment artifacts: {exc}")
+        return
+    st.success(f"Ready: {label} · {dep.cfg.model.name} · {dep.cfg.data.img_size}px · {dep.device.type.upper()} · "
+               f"threshold {dep.threshold:.3f} · smooth {dep.eval_cfg['smooth']} · persistence {dep.eval_cfg['min_consecutive']}")
+    t1, t2, t3 = st.tabs(["Analyse", "Model", "Results"])
+    with t1:
+        tab_analyse(dep, max_frames)
+    with t2:
+        tab_model(dep)
+    with t3:
+        tab_results()
 
 
 if __name__ == "__main__":

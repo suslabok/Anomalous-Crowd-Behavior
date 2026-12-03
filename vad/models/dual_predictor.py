@@ -41,8 +41,10 @@ class DualBranchPredictor(nn.Module):
     def __init__(self, img_size=224, patch=16, clip_len=8, embed_dim=256, depth_spatial=6, depth_temporal=2,
                  depth_fusion=2, heads=8, mlp_ratio=4.0, spatial_frames=1, temporal_input="flow",
                  flow_scale=12.0, residual=True, head_init="zero", skip=False, memory=False, mem_slots=256,
-                 mem_shrink=2.0, mem_tau=0.1):
+                 mem_shrink=2.0, mem_tau=0.1, fusion="cross"):
         super().__init__()
+        if fusion not in ("cross", "concat"):
+            raise ValueError("fusion must be 'cross' or 'concat'")
         if temporal_input not in _TIN_CH:
             raise ValueError(f"temporal_input must be one of {list(_TIN_CH)}")
         self.k, self.tin, self.flow_scale, self.residual = min(spatial_frames, clip_len), temporal_input, flow_scale, residual
@@ -50,7 +52,8 @@ class DualBranchPredictor(nn.Module):
         self.spatial = SpatialBranch(img_size, patch, self.k, embed_dim, depth_spatial, heads, mlp_ratio)
         self.temporal = TemporalBranch(img_size, patch, _TIN_CH[temporal_input], clip_len - 1, embed_dim,
                                        depth_temporal, heads, mlp_ratio)
-        self.fusion = nn.ModuleList([CrossFusionBlock(embed_dim, heads, mlp_ratio) for _ in range(depth_fusion)])
+        # fusion='concat' is the cross-attention ablation: no exchange between branches, only the concatenation + merge below.
+        self.fusion = nn.ModuleList([CrossFusionBlock(embed_dim, heads, mlp_ratio) for _ in range(depth_fusion if fusion == "cross" else 0)])
         self.merge = nn.Sequential(nn.Linear(2 * embed_dim, embed_dim), nn.LayerNorm(embed_dim))
         self.head = TokenDecoder(embed_dim, patch, zero_init=residual, head_init=head_init, skip=skip)
         # Phase 5: memory of normal patterns between fusion and decoder, plus an auxiliary decoder that must rebuild the

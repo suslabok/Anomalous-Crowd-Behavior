@@ -401,9 +401,23 @@ def test_training_dataset_keeps_a_small_frame_cache(tmp_path):
     from vad.data.datasets import TrainClips
     root = tmp_path / "processed"
     for name in ("a", "b", "c"):
-        prepare.write_video(root, "toy", "train", name, [np.full((256, 256, 3), 10 * i, np.uint8) for i in range(40)], 25.0)
+        prepare.write_video(root, "toy", "train", name, [np.full((256, 256, 3), (10 * i) % 256, np.uint8) for i in range(40)], 25.0)
     ds = TrainClips(root, "toy", ["a", "b", "c"], clip_len=4, img_size=64)
     for k in range(len(ds)):
         ds[k]
     assert all(len(st._cache) <= st._cache_n <= 16 for st in ds.stores)
     assert sum(len(st._cache) for st in ds.stores) <= 3 * 16
+
+
+def test_concat_fusion_ablation_has_no_cross_attention_and_still_runs():
+    import torch
+    from vad.models.dual_predictor import DualBranchPredictor
+    kw = dict(img_size=32, patch=8, clip_len=4, embed_dim=16, depth_spatial=1, depth_temporal=1, depth_fusion=2, heads=2,
+              temporal_input="diff", skip=True, head_init="small")
+    cross, concat = DualBranchPredictor(fusion="cross", **kw), DualBranchPredictor(fusion="concat", **kw)
+    assert len(cross.fusion) == 2 and len(concat.fusion) == 0
+    assert sum(p.numel() for p in concat.parameters()) < sum(p.numel() for p in cross.parameters())
+    out = concat(torch.rand(2, 4, 3, 32, 32))
+    assert out.shape == (2, 3, 32, 32)
+    with pytest.raises(ValueError):
+        DualBranchPredictor(fusion="bogus", **kw)

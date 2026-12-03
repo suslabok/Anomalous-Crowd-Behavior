@@ -11,3 +11,7 @@ checkpoint/*
 !checkpoint/.gitkeep
 evals/*
 !evals/.gitkeep
+
+# Local caches
+.pytest_cache/
+*.pyc

@@ -1,0 +1,308 @@
+{
+ "threshold": 1.7557766742624592,
+ "n_videos": 12,
+ "n_frames": 1914,
+ "warmup": 8,
+ "frame_auc_micro_causal": 0.885834451761915,
+ "frame_auc_macro_causal": 0.9556379154644491,
+ "frame_auc_micro_pervideo_norm": 0.9348440572427354,
+ "detection": {
+  "tol_0": {
+   "n_segments": 12,
+   "n_detected": 11,
+   "detection_rate": 0.9166666666666666,
+   "delay_frames_mean": 38.8,
+   "delay_frames_median": 26.0,
+   "delay_s_mean": 3.88,
+   "delay_s_median": 2.6,
+   "n_censored": 7,
+   "n_delay_segments": 5,
+   "n_carryover": 0,
+   "n_false_alarms": 1,
+   "normal_hours": 0.008944444444444444,
+   "false_alarms_per_hour": 111.80124223602485
+  },
+  "tol_5": {
+   "n_segments": 12,
+   "n_detected": 11,
+   "detection_rate": 0.9166666666666666,
+   "delay_frames_mean": 38.8,
+   "delay_frames_median": 26.0,
+   "delay_s_mean": 3.88,
+   "delay_s_median": 2.6,
+   "n_censored": 7,
+   "n_delay_segments": 5,
+   "n_carryover": 0,
+   "n_false_alarms": 1,
+   "normal_hours": 0.00825,
+   "false_alarms_per_hour": 121.2121212121212
+  },
+  "tol_10": {
+   "n_segments": 12,
+   "n_detected": 11,
+   "detection_rate": 0.9166666666666666,
+   "delay_frames_mean": 38.8,
+   "delay_frames_median": 26.0,
+   "delay_s_mean": 3.88,
+   "delay_s_median": 2.6,
+   "n_censored": 7,
+   "n_delay_segments": 5,
+   "n_carryover": 0,
+   "n_false_alarms": 1,
+   "normal_hours": 0.007555555555555557,
+   "false_alarms_per_hour": 132.35294117647058
+  },
+  "tol_20": {
+   "n_segments": 12,
+   "n_detected": 11,
+   "detection_rate": 0.9166666666666666,
+   "delay_frames_mean": 38.8,
+   "delay_frames_median": 26.0,
+   "delay_s_mean": 3.88,
+   "delay_s_median": 2.6,
+   "n_censored": 7,
+   "n_delay_segments": 5,
+   "n_carryover": 0,
+   "n_false_alarms": 1,
+   "normal_hours": 0.0061666666666666675,
+   "false_alarms_per_hour": 162.16216216216213
+  }
+ },
+ "per_video": [
+  {
+   "id": "Test001",
+   "n_frames": 180,
+   "auc": 0.9479166666666666,
+   "n_segments": 1,
+   "n_detected": 1,
+   "segment_starts": [
+    60
+   ],
+   "censored": [
+    false
+   ],
+   "delay_frames": [
+    72
+   ],
+   "n_false_alarms": 0
+  },
+  {
+   "id": "Test002",
+   "n_frames": 180,
+   "auc": 1.0,
+   "n_segments": 1,
+   "n_detected": 1,
+   "segment_starts": [
+    94
+   ],
+   "censored": [
+    false
+   ],
+   "delay_frames": [
+    0
+   ],
+   "n_false_alarms": 0
+  },
+  {
+   "id": "Test003",
+   "n_frames": 150,
+   "auc": 0.9873188405797102,
+   "n_segments": 1,
+   "n_detected": 1,
+   "segment_starts": [
+    0
+   ],
+   "censored": [
+    true
+   ],
+   "delay_frames": [
+    8
+   ],
+   "n_false_alarms": 0
+  },
+  {
+   "id": "Test004",
+   "n_frames": 180,
+   "auc": 1.0,
+   "n_segments": 1,
+   "n_detected": 1,
+   "segment_starts": [
+    30
+   ],
+   "censored": [
+    false
+   ],
+   "delay_frames": [
+    26
+   ],
+   "n_false_alarms": 0
+  },
+  {
+   "id": "Test005",
+   "n_frames": 150,
+   "auc": 0.9878000787091695,
+   "n_segments": 1,
+   "n_detected": 1,
+   "segment_starts": [
+    0
+   ],
+   "censored": [
+    true
+   ],
+   "delay_frames": [
+    8
+   ],
+   "n_false_alarms": 0
+  },
+  {
+   "id": "Test006",
+   "n_frames": 180,
+   "auc": 0.9120151371807002,
+   "n_segments": 1,
+   "n_detected": 1,
+   "segment_starts": [
+    0
+   ],
+   "censored": [
+    true
+   ],
+   "delay_frames": [
+    32
+   ],
+   "n_false_alarms": 0
+  },
+  {
+   "id": "Test007",
+   "n_frames": 180,
+   "auc": 0.98998998998999,
+   "n_segments": 1,
+   "n_detected": 1,
+   "segment_starts": [
+    45
+   ],
+   "censored": [
+    false
+   ],
+   "delay_frames": [
+    26
+   ],
+   "n_false_alarms": 0
+  },
+  {
+   "id": "Test008",
+   "n_frames": 180,
+   "auc": null,
+   "n_segments": 1,
+   "n_detected": 1,
+   "segment_starts": [
+    0
+   ],
+   "censored": [
+    true
+   ],
+   "delay_frames": [
+    26
+   ],
+   "n_false_alarms": 0
+  },
+  {
+   "id": "Test009",
+   "n_frames": 120,
+   "auc": null,
+   "n_segments": 1,
+   "n_detected": 1,
+   "segment_starts": [
+    0
+   ],
+   "censored": [
+    true
+   ],
+   "delay_frames": [
+    66
+   ],
+   "n_false_alarms": 0
+  },
+  {
+   "id": "Test010",
+   "n_frames": 150,
+   "auc": null,
+   "n_segments": 1,
+   "n_detected": 0,
+   "segment_starts": [
+    0
+   ],
+   "censored": [
+    true
+   ],
+   "delay_frames": [
+    null
+   ],
+   "n_false_alarms": 0
+  },
+  {
+   "id": "Test011",
+   "n_frames": 180,
+   "auc": null,
+   "n_segments": 1,
+   "n_detected": 1,
+   "segment_starts": [
+    0
+   ],
+   "censored": [
+    true
+   ],
+   "delay_frames": [
+    8
+   ],
+   "n_false_alarms": 0
+  },
+  {
+   "id": "Test012",
+   "n_frames": 180,
+   "auc": 0.8200626105893561,
+   "n_segments": 1,
+   "n_detected": 1,
+   "segment_starts": [
+    87
+   ],
+   "censored": [
+    false
+   ],
+   "delay_frames": [
+    70
+   ],
+   "n_false_alarms": 1
+  }
+ ],
+ "pixel_auc": 0.9843439284252585,
+ "pixel_auc_anomalous_frames": 0.9843923565560282,
+ "efficiency": {
+  "params": 11693779,
+  "latency_ms": 18.978398066667523,
+  "fps": 52.691486209067236,
+  "device": "cuda",
+  "flops": null
+ },
+ "source": "ped2",
+ "target": "ped2",
+ "ckpt": "/content/drive/MyDrive/vad_project/checkpoints/ped2_dual_skip_sa/epoch=30-step=4185.ckpt",
+ "eval_cfg": {
+  "patch": 16,
+  "topk": 10,
+  "smooth": 5,
+  "thr_percentile": 99.0,
+  "min_consecutive": 1,
+  "tolerances": [
+   0,
+   5,
+   10,
+   20
+  ],
+  "map_sigma": 4.0,
+  "pixel_samples": 300000
+ },
+ "normalizer": {
+  "mean": 0.0005613869962678474,
+  "std": 0.0002946432081693882
+ }
+}

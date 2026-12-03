@@ -31,6 +31,7 @@ model:
   dual_spatial_frames: 1
   depth_temporal: 2        # divided space-time attention blocks in the temporal branch
   depth_fusion: 2          # bidirectional cross-attention fusion blocks
+  fusion: cross            # cross (bidirectional cross-attention) | concat (ablation: concatenation only)
   memory: false            # Phase 5: memory bank of normal patterns (dual_branch only)
   mem_slots: 256           # number of prototypes
   mem_shrink: 2.0          # sparsity: addressing weights below shrink/slots are dropped (0 = off)

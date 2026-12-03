@@ -1,19 +1,10 @@
-"""Local deployment settings for app.py.
+"""Optional local settings for the demo (copy to config.py, which is git-ignored).
 
-Copy this file to ``config.py`` (which is git-ignored) after choosing the final model.
-The evaluation directory MUST come from evaluating that exact checkpoint: it supplies the frozen
-normalizer and alarm threshold, so the demo does not silently recalibrate itself on uploaded video.
+Without this file the app uses the first checkpoint in checkpoint/ and the first folder in evals/ that contains a
+metrics.json. The evaluation folder MUST come from evaluating that exact checkpoint: it supplies the frozen normaliser
+and alarm threshold, so the demo never recalibrates itself on uploaded video. Paths that do not exist are ignored.
+Environment variables VAD_DEMO_CHECKPOINT, VAD_DEMO_EVAL_DIR and VAD_DEMO_LABEL take priority.
 """
-
-# REQUIRED: absolute path to the selected best ``.ckpt`` file.
 FINAL_CHECKPOINT_PATH = ""
-
-# REQUIRED: absolute path to the matching ``results/eval/<run>`` folder. It must contain
-# ``normalizer.json`` and ``metrics.json`` written by scripts/evaluate.py.
 FINAL_EVAL_DIR = ""
-
-# Display-only text; replace when the final model is selected.
 MODEL_LABEL = "Final model pending selection"
-
-# Keep demos responsive. This truncates a long upload; it does not change model scoring.
-MAX_VIDEO_FRAMES = 300
