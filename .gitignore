@@ -2,6 +2,7 @@ __pycache__/
 outputs/
 .ipynb_checkpoints/
 myvenv/
+.venv/
 config.py
 model_res/
 .DS_Store
@@ -15,3 +16,4 @@ evals/*
 # Local caches
 .pytest_cache/
 *.pyc
+extras/

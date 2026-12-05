@@ -43,24 +43,55 @@ footer{visibility:hidden}
 
 
 # ------------------------------------------------------------------ configuration
+# Cross-scene source: trained on ShanghaiTech (13 cameras). Ped2 U-Net is more accurate on Ped2 only.
+PREFERRED = ("sht_unet_s16_e10_sa", "sht_unet_s16_e10_sa_shanghaitech_to_shanghaitech")
+
+
+def _best_ckpt(folder: Path):
+    ranked = sorted(p for p in folder.glob("*.ckpt") if p.name != "last.ckpt")
+    if ranked:
+        return ranked[0]
+    last = folder / "last.ckpt"
+    return last if last.is_file() else None
+
+
+def _bundled_deployment():
+    """Weights live in checkpoint/<run>/, not as loose files. Prefer the ShanghaiTech U-Net."""
+    run, ev_name = PREFERRED
+    ckpt = _best_ckpt(ROOT / "checkpoint" / run)
+    ev = ROOT / "evals" / ev_name
+    if ckpt and (ev / "metrics.json").is_file() and (ev / "normalizer.json").is_file():
+        return str(ckpt), str(ev)
+    for folder in sorted((ROOT / "checkpoint").iterdir()):
+        if not folder.is_dir():
+            continue
+        ckpt = _best_ckpt(folder)
+        if ckpt is None:
+            continue
+        matches = [p for p in (ROOT / "evals").glob(f"{folder.name}_*") if (p / "metrics.json").is_file() and (p / "normalizer.json").is_file()]
+        if matches:
+            return str(ckpt), str(sorted(matches)[0])
+    return "", ""
+
+
 def deployment_defaults():
-    """Optional local settings from config.py (ignored if its paths do not exist), else the first checkpoint and eval folder in this repo."""
+    """Optional local settings from config.py (ignored if its paths do not exist), else the bundled ShanghaiTech U-Net."""
     checkpoint = eval_dir = ""
     label, max_frames = "", 300
     try:
         import config
         label = getattr(config, "MODEL_LABEL", "")
         max_frames = int(getattr(config, "MAX_VIDEO_FRAMES", 300))
-        if Path(config.FINAL_CHECKPOINT_PATH).is_file() and Path(config.FINAL_EVAL_DIR).is_dir():
-            checkpoint, eval_dir = config.FINAL_CHECKPOINT_PATH, config.FINAL_EVAL_DIR
+        ckpt_path, ev_path = Path(config.FINAL_CHECKPOINT_PATH), Path(config.FINAL_EVAL_DIR)
+        if not ckpt_path.is_absolute():
+            ckpt_path, ev_path = ROOT / ckpt_path, ROOT / ev_path
+        if ckpt_path.is_file() and ev_path.is_dir():
+            checkpoint, eval_dir = str(ckpt_path), str(ev_path)
     except ImportError:
         pass
     checkpoint, eval_dir = os.getenv("VAD_DEMO_CHECKPOINT", checkpoint), os.getenv("VAD_DEMO_EVAL_DIR", eval_dir)
     if not (checkpoint and eval_dir):
-        ckpts = sorted((ROOT / "checkpoint").glob("*.ckpt"))
-        evals = sorted(p for p in (ROOT / "evals").glob("*") if (p / "metrics.json").is_file())
-        if ckpts and evals:
-            checkpoint, eval_dir = str(ckpts[0]), str(evals[0])
+        checkpoint, eval_dir = _bundled_deployment()
     if not label and eval_dir:
         label = Path(eval_dir).name.split("_to_")[0]
     return {"checkpoint": checkpoint, "eval_dir": eval_dir, "label": label or "Model", "max_frames": max_frames}
