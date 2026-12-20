@@ -1,0 +1,93 @@
+{
+ "metrics": {
+  "AUC_micro_causal_fused": 0.6474979497833243,
+  "AUC_micro_causal_pred_only": 0.682382886145745,
+  "AUC_micro_causal_app_only": 0.5795361761873111,
+  "AUC_micro_unsmoothed_fused": 0.6460288149741465,
+  "AUC_micro_pervideo_norm (literature-style)": 0.7717263492216382,
+  "AUC_macro_causal_fused": 0.8470580644312158,
+  "TTD_segments": 194.0,
+  "TTD_detection_rate": 0.5,
+  "TTD_delay_mean_frames": 24.36082474226804,
+  "TTD_delay_median_frames": 2.0,
+  "TTD_delay_median_s": 0.08333333333333333,
+  "TTD_false_alarms_per_hour": 500.76283826976345,
+  "AUC_pixel": 0.9574935357514484,
+  "stream_fps": 59.25556305340123,
+  "head_params_M": 4.529024,
+  "backbone_params_M": 21.702528
+ },
+ "threshold": 2.831156874831779,
+ "stats": {
+  "pred_m": 0.381078173715034,
+  "pred_s": 0.22083642747951135,
+  "app_m": 0.1746489484443226,
+  "app_s": 0.03813988927737014,
+  "ppred_m": 0.03696291523150389,
+  "ppred_s": 0.08080928997216569,
+  "papp_m": 0.0895031699629025,
+  "papp_s": 0.026015283789091348
+ },
+ "cfg": {
+  "seed": 42,
+  "data_root": null,
+  "input_base": "/kaggle/input",
+  "cache_dir": "/tmp/stc_cache",
+  "out_dir": "/kaggle/working",
+  "resume": true,
+  "backbone": "vit_small_patch14_dinov2.lvd142m",
+  "pretrained": true,
+  "img_hw": [
+   224,
+   392
+  ],
+  "T": 8,
+  "frame_step": 2,
+  "src_fps": 24,
+  "d_model": 256,
+  "depth": 4,
+  "heads": 8,
+  "dropout": 0.1,
+  "batch_size": 16,
+  "epochs": 20,
+  "clips_per_epoch": 12000,
+  "val_clips": 1500,
+  "lr": 0.0003,
+  "weight_decay": 0.05,
+  "warmup_frac": 0.05,
+  "grad_clip": 1.0,
+  "patience": 4,
+  "hflip_p": 0.5,
+  "num_workers": 4,
+  "val_frac": 0.1,
+  "feat_bs": 64,
+  "bank_frame_every": 20,
+  "bank_patches_per_frame": 64,
+  "bank_size": 50000,
+  "knn_k": 3,
+  "topk_frac": 0.02,
+  "fuse_w": 0.5,
+  "ema_alpha": 0.3,
+  "thr_pct": 99.0,
+  "sustain": 3,
+  "tolerances": [
+   0,
+   6,
+   12
+  ],
+  "op_points": [
+   95.0,
+   97.5,
+   99.0,
+   99.5,
+   99.9
+  ],
+  "pixel_eval_every": 10,
+  "pixel_eval_hw": [
+   120,
+   214
+  ],
+  "fps_frames": 200,
+  "demo_max_frames": 400
+ }
+}
