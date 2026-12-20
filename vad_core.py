@@ -307,7 +307,9 @@ class StreamingDetector:
         app = knn_dist(f, self.bank, self.cfg["knn_k"]).cpu()
         k = min(self.T, len(self.buf) // self.step_frames)
         err = None
-        if k > 0:
+        # Skip the head forward pass entirely when fuse_w=0 (appearance-only mode).
+        # The buffer is still updated so fuse_w can be changed at runtime without a reset.
+        if k > 0 and self.cfg.get("fuse_w", 0.5) > 0.0:
             ctx = torch.stack([self.buf[-self.step_frames * i] for i in range(k, 0, -1)])[None]
             with amp_ctx(self.dev):
                 pred = self.head(ctx)[0, -1]

@@ -298,10 +298,62 @@ def alarm_segments(alarms: np.ndarray) -> list[tuple[int, int]]:
     return segs
 
 
-def run_analysis(upload, det: StreamingDetector, max_frames: int, cache_salt: str = "") -> dict:
-    """Score the uploaded clip once. Alarm recomputation (threshold / sustain changes)
-    happens separately in recompute_alarms() — no re-scoring needed."""
-    key = (hashlib.sha1(upload.getvalue()).hexdigest(), max_frames, cache_salt)
+def _pixel_diff(a: np.ndarray, b: np.ndarray, scale: int = 64) -> float:
+    """Cheap mean absolute pixel difference between two BGR frames, normalised to [0, 1].
+    Downscales to `scale` px on the short side before comparing — fast and noise-robust."""
+    h, w = a.shape[:2]
+    s = scale / min(h, w)
+    th, tw = max(1, int(h * s)), max(1, int(w * s))
+    fa = cv2.resize(a, (tw, th), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+    fb = cv2.resize(b, (tw, th), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+    return float(np.mean(np.abs(fa - fb)))
+
+
+def _select_frames(frames: list, stride: int, spike_thr: float) -> list[int]:
+    """Hybrid frame selection: regular heartbeat every `stride` frames PLUS any frame
+    whose pixel difference from the last selected frame exceeds `spike_thr`.
+
+    Guarantees:
+    - Frame 0 is always included (warm-up anchor).
+    - Every `stride`-th frame is included (catches static anomalies).
+    - Any frame with large scene change is included (catches sudden anomalies).
+    - No frame is included twice.
+    """
+    n = len(frames)
+    selected = set()
+    selected.add(0)
+
+    # Regular heartbeat
+    for i in range(0, n, max(1, stride)):
+        selected.add(i)
+
+    # Spike detection: compare each frame to the immediately preceding frame.
+    # prev always advances one step so we catch any sudden per-frame change.
+    if spike_thr > 0.0:
+        for i in range(1, n):
+            if _pixel_diff(frames[i], frames[i - 1], scale=64) >= spike_thr:
+                selected.add(i)
+
+    return sorted(selected)
+
+
+def run_analysis(upload, det: StreamingDetector, max_frames: int,
+                 frame_stride: int = 2, spike_thr: float = 0.05,
+                 cache_salt: str = "") -> dict:
+    """Score the uploaded clip with hybrid adaptive + fixed-stride frame sampling.
+
+    - Every `frame_stride`-th frame is always scored (heartbeat — catches static
+      anomalies that show low inter-frame change after onset).
+    - Any frame whose mean absolute pixel difference from the previous frame
+      exceeds `spike_thr` is also scored (spike — catches sudden scene changes
+      like a cyclist entering the frame).
+    - Skipped frames are forward-filled from the most recent scored frame so the
+      score timeline and frame inspector stay aligned with the original video.
+    - Alarm recomputation (threshold/sustain changes) is done in recompute_alarms()
+      without re-scoring.
+    """
+    key = (hashlib.sha1(upload.getvalue()).hexdigest(), max_frames,
+           frame_stride, spike_thr, cache_salt)
     if st.session_state.get("analysis_key") == key:
         return st.session_state["analysis"]
 
@@ -313,31 +365,64 @@ def run_analysis(upload, det: StreamingDetector, max_frames: int, cache_salt: st
     finally:
         Path(tmp.name).unlink(missing_ok=True)
 
+    n = len(frames)
     det.reset()
-    scores, z_preds, z_apps, patch_zs = [], [], [], []
-    bar = st.progress(0, text="Scoring frame by frame…")
-    for i, frame in enumerate(frames):
-        r = det.step(frame)
-        scores.append(r["score"])
-        z_preds.append(r["z_pred"])
-        z_apps.append(r["z_app"])
-        patch_zs.append(r["patch_z"])
-        bar.progress((i + 1) / len(frames), text=f"Scored frame {i + 1}/{len(frames)}")
+
+    sampled = _select_frames(frames, frame_stride, spike_thr)
+    n_sampled = len(sampled)
+    sampled_set = set(sampled)
+
+    scores_raw   = {}
+    z_preds_raw  = {}
+    z_apps_raw   = {}
+    patch_zs_raw = {}
+
+    bar = st.progress(0, text="Scoring frames…")
+    for step, i in enumerate(sampled):
+        r = det.step(frames[i])
+        scores_raw[i]   = r["score"]
+        z_preds_raw[i]  = r["z_pred"]
+        z_apps_raw[i]   = r["z_app"]
+        patch_zs_raw[i] = r["patch_z"]
+        bar.progress((step + 1) / n_sampled,
+                     text=f"Frame {i + 1}/{n} · {step + 1}/{n_sampled} scored")
     bar.empty()
 
-    n = len(frames)
-    armed = np.arange(n) >= det.step_frames
+    # Forward-fill skipped frames from the last scored frame
+    scores_ff   = np.zeros(n, dtype=np.float32)
+    z_preds_ff  = np.zeros(n, dtype=np.float32)
+    z_apps_ff   = np.zeros(n, dtype=np.float32)
+    patch_zs_ff = [None] * n
+    last_i = sampled[0]
+    for i in range(n):
+        if i in sampled_set:
+            last_i = i
+        scores_ff[i]   = scores_raw[last_i]
+        z_preds_ff[i]  = z_preds_raw[last_i]
+        z_apps_ff[i]   = z_apps_raw[last_i]
+        patch_zs_ff[i] = patch_zs_raw[last_i]
+
+    # Spike frames are marked in sampled_set for display in the timeline
+    heartbeat_set = set(range(0, n, max(1, frame_stride)))
+    spike_set = sampled_set - heartbeat_set
+
+    armed = np.arange(n) >= (det.step_frames * frame_stride)
 
     a = Analysis(
         fps=fps, frames=frames,
-        scores=np.array(scores, dtype=np.float32),
+        scores=scores_ff,
         alarms=np.zeros(n, dtype=bool),
-        z_preds=np.array(z_preds, dtype=np.float32),
-        z_apps=np.array(z_apps, dtype=np.float32),
-        patch_zs=patch_zs,
+        z_preds=z_preds_ff,
+        z_apps=z_apps_ff,
+        patch_zs=patch_zs_ff,
         armed=armed, thr=det.thr, grid=det.grid,
     )
-    result = dict(a=a, segments=[], total=total, name=upload.name)
+    result = dict(
+        a=a, segments=[], total=total, name=upload.name,
+        frame_stride=frame_stride, spike_thr=spike_thr,
+        n_scored=n_sampled, n_spike=len(spike_set),
+        spike_frames=sorted(spike_set),
+    )
     st.session_state.update(analysis_key=key, analysis=result,
                             frame_i=min(det.step_frames, n - 1))
     return result
@@ -389,7 +474,7 @@ def section_title(title: str, lead: str = ""):
         st.markdown(f'<div class="section-lead">{lead}</div>', unsafe_allow_html=True)
 
 
-def score_chart(a: Analysis, segments, cur: int):
+def score_chart(a: Analysis, segments, cur: int, spike_frames: list | None = None):
     n = len(a.scores)
     df = pd.DataFrame({
         "frame": np.arange(n),
@@ -411,6 +496,12 @@ def score_chart(a: Analysis, segments, cur: int):
     if segments:
         bands = pd.DataFrame({"s": [s for s, _ in segments], "e": [e + 1 for _, e in segments]})
         layers.append(alt.Chart(bands).mark_rect(color="#dc2626", opacity=0.14).encode(x="s:Q", x2="e:Q"))
+    # Spike frames: small amber tick marks along the bottom of the chart
+    if spike_frames:
+        spk_df = pd.DataFrame({"frame": spike_frames, "y": [float(a.scores.min())] * len(spike_frames)})
+        layers.append(alt.Chart(spk_df).mark_tick(
+            color="#f59e0b", thickness=1, size=8, opacity=0.55
+        ).encode(x=alt.X("frame:Q"), y=alt.Y("y:Q", title="")))
     layers.append(alt.Chart(df).mark_line(color="#2563eb", strokeWidth=2).encode(
         x=x, y=y,
         tooltip=[alt.Tooltip("frame:Q"),
@@ -429,8 +520,39 @@ def jump(frame: int):
     st.session_state.frame_i = frame
 
 
+# ------------------------------------------------------------------ overlay video
+def generate_overlay_video(a: Analysis, fps: float) -> bytes:
+    """Render an overlay MP4 from already-computed analysis data.
+
+    Uses the cached frames, patch heatmaps, scores and alarms — no model
+    re-run or DINOv2 forward pass needed. Only image rendering operations.
+    """
+    tmp_out = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
+    try:
+        tmp_out.close()
+        H, W = a.frames[0].shape[:2]
+        writer = cv2.VideoWriter(
+            tmp_out.name, cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H)
+        )
+        bar = st.progress(0, text="Rendering overlay video…")
+        n = len(a.frames)
+        for i, frame in enumerate(a.frames):
+            heat = heatmap_from_patches(a.patch_zs[i].flatten(), a.grid, (H, W))
+            writer.write(render_overlay(frame, heat, float(a.scores[i]),
+                                        a.thr, bool(a.alarms[i])))
+            if i % 15 == 0:
+                bar.progress((i + 1) / n, text=f"Rendering frame {i + 1}/{n}…")
+        writer.release()
+        bar.progress(1.0, text=f"Done — {n} frames rendered.")
+        bar.empty()
+        return Path(tmp_out.name).read_bytes()
+    finally:
+        Path(tmp_out.name).unlink(missing_ok=True)
+
+
 # ------------------------------------------------------------------ Analyse tab
-def tab_analyse(det: StreamingDetector, max_frames: int, cache_salt: str = ""):
+def tab_analyse(det: StreamingDetector, max_frames: int, frame_stride: int = 2,
+                spike_thr: float = 0.05, cache_salt: str = ""):
     section_title(
         "Analyse a video",
         "Upload a short clip. Each frame is scored using only frames before it — alarms could fire live. "
@@ -454,7 +576,9 @@ def tab_analyse(det: StreamingDetector, max_frames: int, cache_salt: str = ""):
         return
 
     try:
-        res = run_analysis(upload, det, int(max_frames), cache_salt=cache_salt)
+        res = run_analysis(upload, det, int(max_frames),
+                           frame_stride=frame_stride, spike_thr=spike_thr,
+                           cache_salt=cache_salt)
     except Exception as exc:
         st.error(f"Could not analyse the video: {exc}")
         return
@@ -466,11 +590,24 @@ def tab_analyse(det: StreamingDetector, max_frames: int, cache_salt: str = ""):
         st.session_state.last_segs_key = (res["name"], segs[0][0])
 
     n = len(a.scores)
+    n_scored = res.get("n_scored", n)
+    fs = res.get("frame_stride", 1)
+
     if res["total"] and res["total"] > n:
         st.warning(
             f"Only the first {n:,} of {res['total']:,} frames were analysed "
             f"(see **Max frames** in the sidebar)."
         )
+    n_spike = res.get("n_spike", 0)
+    s_thr   = res.get("spike_thr", 0.0)
+    if fs > 1 or n_spike > 0:
+        heartbeat_count = n_scored - n_spike
+        parts = [f"{n_scored:,} of {n:,} frames scored ({100*n_scored/n:.0f}%)"]
+        parts.append(f"heartbeat every {fs} frames ({heartbeat_count:,} frames)")
+        if s_thr > 0.0:
+            parts.append(f"+ {n_spike:,} spike frames (pixel diff > {s_thr:.2f})")
+        parts.append(f"max extra delay {1000/a.fps*(fs-1):.0f} ms")
+        st.info("Adaptive sampling: " + " · ".join(parts))
 
     peak = int(np.argmax(np.where(a.armed, a.scores, -np.inf)))
 
@@ -507,10 +644,11 @@ def tab_analyse(det: StreamingDetector, max_frames: int, cache_salt: str = ""):
         st.markdown(
             '<div class="section-lead">'
             'Dashed line: alarm threshold · Red bands: alarm on · Grey band: warm-up · '
-            'Grey line: inspected frame.'
+            'Grey line: inspected frame · Amber ticks: spike-sampled frames (large scene change).'
             '</div>', unsafe_allow_html=True
         )
-        stretch(st.altair_chart, score_chart(a, segs, min(cur, n - 1)))
+        stretch(st.altair_chart, score_chart(a, segs, min(cur, n - 1),
+                                              spike_frames=res.get("spike_frames")))
 
         if segs:
             st.markdown("#### Alarm events")
@@ -532,12 +670,39 @@ def tab_analyse(det: StreamingDetector, max_frames: int, cache_salt: str = ""):
             "z_app": np.round(a.z_apps, 4),
             "alarm": a.alarms.astype(int),
         })
-        st.download_button(
+        dl1, dl2 = st.columns([1, 1])
+        dl1.download_button(
             "⬇ Download per-frame scores (CSV)",
             export.to_csv(index=False),
             file_name=f"{Path(res['name']).stem}_scores.csv",
             mime="text/csv",
         )
+
+        st.markdown("---")
+        st.markdown("#### Overlay video")
+        st.markdown(
+            '<div class="section-lead">'
+            'Render the full uploaded clip with the heatmap, score, threshold and alarm border '
+            'burned into every frame — the same format as the Kaggle training demo. '
+            'Uses the current threshold and sustain settings.'
+            '</div>', unsafe_allow_html=True,
+        )
+        if st.button("Generate overlay video", type="primary"):
+            try:
+                video_bytes = generate_overlay_video(a, a.fps)
+                st.session_state["overlay_video"] = video_bytes
+                st.session_state["overlay_name"] = Path(res["name"]).stem
+            except Exception as exc:
+                st.error(f"Video generation failed: {exc}")
+
+        if "overlay_video" in st.session_state:
+            st.video(st.session_state["overlay_video"])
+            st.download_button(
+                "⬇ Download overlay video (MP4)",
+                st.session_state["overlay_video"],
+                file_name=f"{st.session_state.get('overlay_name', 'output')}_overlay.mp4",
+                mime="video/mp4",
+            )
 
     with frame_tab:
         nav = st.columns([1, 1, 10])
@@ -617,13 +782,13 @@ def tab_model(det: StreamingDetector):
 
     st.markdown("#### Notes on the operating point")
     st.markdown(
-        '<div class="note">The <b>threshold</b> is fixed on held-out <b>normal</b> validation video — '
+        '<div class="note">The <b>threshold</b> is fixed on held-out <b>normal</b> validation video - '
         'no test labels used to pick it.</div>'
         '<div class="note neg">At the training threshold, the test-set false-alarm rate is high because '
         'normal-but-novel motions (occlusions, scene changes) exceed the threshold across all 13 scenes. '
         'For a specific camera, raise the threshold (sidebar) or run <b>Per-camera calibration</b>.</div>'
         '<div class="note">The <b>appearance stream</b> can be extended with the target camera\'s own '
-        'normal patches at calibration time — no retraining needed.</div>',
+        'normal patches at calibration time - no retraining needed.</div>',
         unsafe_allow_html=True,
     )
 
@@ -725,12 +890,33 @@ def do_calibration(det: StreamingDetector, upload, max_frames: int, extend_bank:
 
 
 # ------------------------------------------------------------------ sidebar
-def build_sidebar(det: StreamingDetector, baseline_thr: float, model_path: str) -> tuple[int, str]:
-    """Render the sidebar, mutate det.thr / det.cfg in place, return (max_frames, cache_salt)."""
+def build_sidebar(det: StreamingDetector, baseline_thr: float, model_path: str) -> tuple[int, int, float, str]:
+    """Render the sidebar, mutate det.thr / det.cfg in place, return (max_frames, frame_stride, cache_salt)."""
     with st.sidebar:
         st.markdown("## Setup")
         max_frames = st.number_input("Max upload frames", 20, 2000, 300, step=10,
                                      help="Hard cap on how many frames to analyse per upload.")
+        frame_stride = st.select_slider(
+            "Heartbeat stride",
+            options=[1, 2, 3, 4, 6],
+            value=2,
+            help=(
+                "Score every Nth frame regardless of scene change (the heartbeat). "
+                "Catches static anomalies that persist with low inter-frame change. "
+                "Stride 2 matches the model's training frame_step and is the recommended default."
+            ),
+        )
+        spike_thr = st.slider(
+            "Spike threshold",
+            min_value=0.0, max_value=0.3,
+            value=0.05, step=0.01,
+            help=(
+                "Also score any frame whose mean absolute pixel difference from the previous "
+                "frame exceeds this value (0 = disabled). Catches sudden scene changes — a "
+                "cyclist entering, a vehicle appearing — even between heartbeat frames. "
+                "Computed on a 64px thumbnail so it costs almost nothing."
+            ),
+        )
         with st.expander("Change model file"):
             new_path = st.text_input("vad_model.pt path", value=model_path,
                                      placeholder="checkpoint/vad_model.pt",
@@ -813,7 +999,7 @@ Early frames show *warming up* while the temporal ring buffer fills. The appeara
 active from frame 0.
             """)
 
-        return int(max_frames), st.session_state.get("cache_salt", "base")
+        return int(max_frames), int(frame_stride), float(spike_thr), st.session_state.get("cache_salt", "base")
 
 
 # ------------------------------------------------------------------ main
@@ -841,7 +1027,7 @@ def main():
     baseline_thr = st.session_state.setdefault("baseline_thr", float(det.thr))
     st.session_state.setdefault("cache_salt", "base")
 
-    max_frames, cache_salt = build_sidebar(det, baseline_thr, model_path)
+    max_frames, frame_stride, spike_thr, cache_salt = build_sidebar(det, baseline_thr, model_path)
 
     # ---------- page header: title + lead + compact status strip
     st.markdown(
@@ -849,7 +1035,7 @@ def main():
         '<h1>Causal Crowd Anomaly Detection</h1>'
         '<p class="app-sub">'
         'Unsupervised, frame-by-frame anomaly detection for fixed pedestrian and street cameras. '
-        'Flags unusual regions, never individuals — alarms are prompts for human review.'
+        'Flags unusual regions, never individuals - alarms are prompts for human review.'
         '</p>'
         f'<div class="status-bar">'
         f'<span><span class="dot"></span><b>Model ready</b></span>'
@@ -869,7 +1055,8 @@ def main():
 
     t1, t2, t3 = st.tabs(["Analyse", "Model", "Results"])
     with t1:
-        tab_analyse(det, max_frames, cache_salt=cache_salt)
+        tab_analyse(det, max_frames, frame_stride=frame_stride,
+                    spike_thr=spike_thr, cache_salt=cache_salt)
     with t2:
         tab_model(det)
     with t3:
