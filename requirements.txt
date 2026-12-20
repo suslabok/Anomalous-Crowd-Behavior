@@ -1,19 +1,20 @@
-# Training and evaluation
+# Core inference and demo (required for app.py)
 torch
 torchvision
-pytorch-lightning>=2.2
-omegaconf
+timm                       # DINOv2 ViT-S/14 backbone weights
 opencv-python-headless
-scikit-learn
-scipy              # used by vad/data/prepare.py (.mat annotation files)
-tensorboard        # Lightning's TensorBoardLogger in train.py
-tqdm
-matplotlib
-pytest
+numpy
 
-# Demo app (streamlit run app.py)
-streamlit          # also provides altair for the score chart
+# Demo app
+streamlit                  # also provides altair for the score chart
+pandas
 
-# Not installed on purpose: nothing in the code imports them.
-#   timm           add back for the planned backbone study (Swin / DINOv2 features)
-#   albumentations, torchmetrics
+# Training (Kaggle notebook only; not needed for the demo)
+# pytorch-lightning>=2.2
+# omegaconf
+# scipy
+# scikit-learn
+# tensorboard
+# tqdm
+# matplotlib
+# pytest
