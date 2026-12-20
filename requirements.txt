@@ -9,12 +9,4 @@ numpy
 streamlit                  # also provides altair for the score chart
 pandas
 
-# Training (Kaggle notebook only; not needed for the demo)
-# pytorch-lightning>=2.2
-# omegaconf
-# scipy
-# scikit-learn
-# tensorboard
-# tqdm
-# matplotlib
-# pytest
+

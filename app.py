@@ -1,12 +1,4 @@
 """Interactive, causal anomaly-detection demo (Streamlit).
-
-Run from the repository root::
-
-    streamlit run app.py
-
-Uses vad_core.StreamingDetector and checkpoint/vad_model.pt (produced by the Kaggle training run).
-The model package is self-contained: config, head weights, appearance bank, normalisation stats
-and threshold are all embedded in vad_model.pt. No separate eval dir is needed.
 """
 from __future__ import annotations
 
@@ -28,8 +20,6 @@ from vad_core import StreamingDetector, alarm_sequence, heatmap_from_patches, re
 ROOT = Path(__file__).resolve().parent
 KAGGLE_RESULTS = ROOT / "kaggle_outputs" / "results.json"
 
-# ------------------------------------------------------------------ design tokens
-# One accent palette, one radius scale, consistent spacing. Light + dark aware.
 CSS = """
 <style>
 :root{

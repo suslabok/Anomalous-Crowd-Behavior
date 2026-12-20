@@ -1,19 +1,26 @@
 __pycache__/
-outputs/
+*.pyc
 .ipynb_checkpoints/
-myvenv/
-.venv/
-config.py
-model_res/
 .DS_Store
 
-# Keep the checkpoint and evals directories themselves, but ignore their contents
+# Virtual envs
+myvenv/
+.venv/
+
+# Secrets — never commit these
+env
+.env
+*.key
+*.pem
+
+# Local-only files
+config.py
+outputs/
+model_res/
+extras/
+results/appearance_diag/
+
+
+# Keep the checkpoint directory itself, ignore the (large) weights
 checkpoint/*
 !checkpoint/.gitkeep
-evals/*
-!evals/.gitkeep
-
-# Local caches
-.pytest_cache/
-*.pyc
-extras/
