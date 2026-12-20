@@ -1,27 +1,5 @@
 """Diagnose the appearance stream of a trained vad_model.pt package.
 
-The Kaggle run produced app-only AUC = 0.58 (barely better than chance) vs pred-only 0.68
-and fused 0.65. This script isolates whether the weakness is bank coverage, distance
-distribution, or the fusion weight — without any retraining.
-
-Usage:
-    python scripts/diagnose_appearance.py \\
-        --model checkpoint/vad_model.pt \\
-        --normal   path/to/normal_video_or_frames \\
-        --abnormal path/to/abnormal_video_or_frames   # optional, enables AUC + fuse sweep
-
-Pass either:
-- a video file (anything cv2 can read),
-- a directory of image frames (.jpg / .png, read in lexical order), or
-- a glob pattern (quoted) that expands to frames.
-
-Outputs (printed + saved under results/appearance_diag/):
-    distances.png    kNN cosine-distance histogram, normal vs abnormal
-    bank_hits.png    how often each of the 50k prototypes is the nearest neighbour
-    fuse_sweep.csv   AUC micro vs fuse_w ∈ {0.0, 0.1, ..., 1.0} if --abnormal is given
-    summary.json     numeric summary of everything above
-
-Run from the repo root.
 """
 from __future__ import annotations
 
