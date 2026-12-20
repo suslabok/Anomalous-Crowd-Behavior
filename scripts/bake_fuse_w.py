@@ -1,13 +1,4 @@
 """Patch vad_model.pt in place to set a new fuse_w (and nothing else).
-
-The diagnostic (scripts/diagnose_appearance.py) showed that on ShanghaiTech campus data
-the appearance stream alone gives AUC ~0.997 while the trained fuse_w=0.5 drags it down
-to 0.93. For campus deployment, fuse_w=0.0 (appearance only) is the right default.
-
-Usage:
-    python scripts/bake_fuse_w.py                 # fuse_w -> 0.0, in-place
-    python scripts/bake_fuse_w.py --w 0.1         # keep a small temporal contribution
-    python scripts/bake_fuse_w.py --model path/to/vad_model.pt
 """
 from __future__ import annotations
 
