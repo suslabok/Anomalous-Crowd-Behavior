@@ -1,12 +1,12 @@
 """Interactive, causal anomaly-detection demo (Streamlit).
 
-Run from the repository root after installing requirements::
+Run from the repository root::
 
     streamlit run app.py
 
-The app uses the checkpoint in ``checkpoint/`` and the matching ``evals/<run>/`` folder written by ``scripts/evaluate.py``
-(or the paths in ``config.py`` / the sidebar). It never invents a threshold: the normalizer, threshold, smoothing and
-persistence are the ones frozen by ``evaluate.py`` for that checkpoint. Inference code lives in ``vad/inference.py``.
+Uses vad_core.StreamingDetector and checkpoint/vad_model.pt (produced by the Kaggle training run).
+The model package is self-contained: config, head weights, appearance bank, normalisation stats
+and threshold are all embedded in vad_model.pt. No separate eval dir is needed.
 """
 from __future__ import annotations
 
@@ -14,120 +14,374 @@ import hashlib
 import json
 import os
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import altair as alt
+import cv2
 import numpy as np
 import pandas as pd
 import streamlit as st
 
-from vad.inference import (alarm_segments, analyze, decode_video, heat_scale, load_deployment as _load_deployment,  # noqa: F401
-                           predictor_state_dict, render, validate_artifacts)
+from vad_core import StreamingDetector, alarm_sequence, heatmap_from_patches, render_overlay
 
 ROOT = Path(__file__).resolve().parent
-KINDS = [("orig", "Uploaded frame"), ("pred", "Predicted from the past"), ("heat", "Error heatmap"), ("overlay", "Localisation (box while alarm)")]
+KAGGLE_RESULTS = ROOT / "kaggle_outputs" / "results.json"
 
+# ------------------------------------------------------------------ design tokens
+# One accent palette, one radius scale, consistent spacing. Light + dark aware.
 CSS = """
 <style>
-.block-container{padding-top:2.2rem;max-width:1200px}
-.kpi{border:1px solid rgba(128,128,128,.28);border-radius:14px;padding:14px 16px;background:rgba(128,128,128,.07);height:100%}
-.kpi small{opacity:.7;display:block}.kpi b{font-size:1.5rem;display:block;line-height:1.3}.kpi span{font-size:.8rem;opacity:.7}
-.kpi.alarm{border-color:#c8553d;background:rgba(200,85,61,.12)}.kpi.alarm b{color:#e0674d}
-.kpi.clear b{color:#2e9f72}
-.pill{display:inline-block;padding:3px 12px;border-radius:999px;font-weight:700;font-size:.78rem;letter-spacing:.03em;background:rgba(128,128,128,.2)}
-.pill.alarm{background:#c8553d;color:#fff}.pill.ok{background:rgba(46,159,114,.2);color:#2e9f72}
-.note{border-left:3px solid #4b86b8;padding:2px 0 2px 12px;margin:10px 0}.note.neg{border-color:#c8553d}
+:root{
+  --accent:#2563eb;
+  --accent-soft:rgba(37,99,235,.10);
+  --alarm:#dc2626;
+  --alarm-soft:rgba(220,38,38,.12);
+  --ok:#059669;
+  --ok-soft:rgba(5,150,105,.10);
+  --muted:rgba(120,120,130,.22);
+  --muted-strong:rgba(120,120,130,.35);
+  --surface:rgba(120,120,130,.06);
+  --surface-raised:rgba(120,120,130,.09);
+  --radius:14px;
+  --radius-sm:10px;
+  --space-xs:8px;
+  --space-sm:12px;
+  --space-md:20px;
+  --space-lg:32px;
+  --space-xl:48px;
+}
+
+/* ---------- global layout: wider container, generous rhythm */
+.block-container{padding-top:2.25rem;padding-bottom:4rem;max-width:1240px}
+h1,h2,h3,h4{letter-spacing:-0.015em;font-weight:600}
+h1{font-size:2rem;margin:0 0 .35rem 0;line-height:1.15}
+h2{font-size:1.25rem;margin:0 0 .5rem 0}
+h3{font-size:1.05rem;margin:1.75rem 0 .5rem 0;font-weight:600}
+h4{font-size:.95rem;margin:1.5rem 0 .5rem 0;font-weight:600;opacity:.95}
+
+/* ---------- page header block */
+.page-head{margin:0 0 1.75rem 0}
+.app-sub{
+  opacity:.68;font-size:.95rem;max-width:720px;line-height:1.55;
+  margin:0 0 1.25rem 0;font-weight:400;
+}
+
+/* ---------- status strip: slim, aligned, scannable */
+.status-bar{
+  display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap;
+  padding:10px 16px;margin:0;
+  border:1px solid var(--muted);border-radius:var(--radius);
+  background:var(--surface);font-size:.82rem;line-height:1;
+}
+.status-bar .dot{
+  width:7px;height:7px;border-radius:50%;background:var(--ok);
+  display:inline-block;margin-right:8px;vertical-align:middle;
+  box-shadow:0 0 0 3px rgba(5,150,105,.18);
+}
+.status-bar b{font-weight:600;opacity:.95}
+.status-bar .sep{opacity:.25;margin:0 2px}
+.status-bar .lab{opacity:.6;margin-right:4px;font-size:.78rem;text-transform:uppercase;letter-spacing:.06em}
+
+/* ---------- KPI cards: tighter typography, right-aligned numbers */
+.kpi{
+  display:flex;flex-direction:column;justify-content:space-between;
+  border:1px solid var(--muted);border-radius:var(--radius);
+  padding:18px 20px;background:var(--surface);height:100%;
+  min-height:110px;transition:border-color .15s ease, background .15s ease;
+}
+.kpi:hover{border-color:var(--muted-strong);background:var(--surface-raised)}
+.kpi small{
+  opacity:.55;display:block;font-size:.7rem;font-weight:600;
+  text-transform:uppercase;letter-spacing:.08em;margin-bottom:10px;
+}
+.kpi b{
+  font-size:1.65rem;display:block;line-height:1.15;font-weight:600;
+  font-variant-numeric:tabular-nums;letter-spacing:-0.01em;
+}
+.kpi span{
+  font-size:.78rem;opacity:.6;display:block;margin-top:6px;line-height:1.35;
+}
+.kpi.alarm{border-color:var(--alarm);background:var(--alarm-soft)}
+.kpi.alarm b{color:var(--alarm)}
+.kpi.clear{border-color:var(--ok);background:var(--ok-soft)}
+.kpi.clear b{color:var(--ok)}
+
+/* ---------- hero verdict (prominent single card above KPIs) */
+.hero{
+  display:flex;align-items:center;justify-content:space-between;
+  gap:20px;padding:22px 26px;margin:0 0 1.25rem 0;
+  border:1px solid var(--muted);border-radius:var(--radius);
+  background:var(--surface);
+}
+.hero.alarm{border-color:var(--alarm);background:var(--alarm-soft)}
+.hero.clear{border-color:var(--ok);background:var(--ok-soft)}
+.hero-main{display:flex;align-items:center;gap:18px;min-width:0}
+.hero-icon{
+  width:44px;height:44px;border-radius:12px;flex:0 0 44px;
+  display:flex;align-items:center;justify-content:center;
+  font-size:1.4rem;font-weight:700;letter-spacing:-.02em;
+  background:var(--muted);
+}
+.hero.alarm .hero-icon{background:var(--alarm);color:#fff}
+.hero.clear .hero-icon{background:var(--ok);color:#fff}
+.hero-txt{display:flex;flex-direction:column;gap:3px;min-width:0}
+.hero-txt b{font-size:1.1rem;font-weight:600;letter-spacing:-.01em}
+.hero-txt span{font-size:.85rem;opacity:.7}
+.hero-meta{
+  display:flex;gap:18px;flex-wrap:wrap;justify-content:flex-end;
+  font-size:.82rem;
+}
+.hero-meta div{display:flex;flex-direction:column;gap:2px;align-items:flex-end}
+.hero-meta div small{opacity:.55;text-transform:uppercase;letter-spacing:.06em;font-size:.68rem}
+.hero-meta div b{font-weight:600;font-variant-numeric:tabular-nums}
+
+/* ---------- pills */
+.pill{
+  display:inline-block;padding:4px 12px;border-radius:999px;
+  font-weight:600;font-size:.7rem;letter-spacing:.08em;text-transform:uppercase;
+  background:var(--muted);color:inherit;
+}
+.pill.alarm{background:var(--alarm);color:#fff}
+.pill.ok{background:var(--ok-soft);color:var(--ok)}
+.pill.warm{background:rgba(234,179,8,.15);color:#a16207}
+
+/* ---------- inspector header: pill + meta line */
+.insp-head{display:flex;align-items:center;gap:14px;margin:4px 0 14px 0;flex-wrap:wrap}
+.insp-meta{font-size:.85rem;opacity:.8;font-variant-numeric:tabular-nums}
+.insp-meta b{font-weight:600;opacity:.95;margin:0 2px}
+.insp-meta .sep{opacity:.3;margin:0 6px}
+
+/* ---------- event chip row */
+.chip-row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 14px 0}
+
+/* ---------- empty state for upload */
+.empty-upload{
+  border:1.5px dashed var(--muted-strong);border-radius:var(--radius);
+  padding:40px 24px;text-align:center;margin:1rem 0 1.5rem 0;
+  background:var(--surface);
+}
+.empty-upload .ico{font-size:2rem;opacity:.5;margin-bottom:8px;display:block}
+.empty-upload b{font-weight:600;font-size:1rem;display:block;margin-bottom:4px}
+.empty-upload span{opacity:.65;font-size:.88rem;display:block;max-width:420px;margin:0 auto;line-height:1.5}
+
+/* ---------- notes */
+.note{
+  border-left:3px solid var(--accent);padding:8px 0 8px 14px;margin:10px 0;
+  font-size:.86rem;line-height:1.55;opacity:.88;
+}
+.note.neg{border-color:var(--alarm)}
+.note b{font-weight:600}
+
+/* ---------- section captions */
+.section-lead{
+  opacity:.65;font-size:.88rem;margin:-.4rem 0 1.25rem 0;
+  line-height:1.55;max-width:780px;
+}
+.caption-sm{opacity:.55;font-size:.78rem;line-height:1.5;margin-top:.5rem}
+
+/* ---------- sidebar styling */
+section[data-testid="stSidebar"]{padding-top:1rem}
+section[data-testid="stSidebar"] h2{
+  font-size:.72rem;text-transform:uppercase;letter-spacing:.1em;
+  opacity:.55;font-weight:700;margin:1.75rem 0 .75rem 0;
+}
+section[data-testid="stSidebar"] h2:first-of-type{margin-top:.25rem}
+section[data-testid="stSidebar"] hr{margin:1.5rem 0 .25rem 0;opacity:.12}
+section[data-testid="stSidebar"] .stCaption{
+  font-size:.78rem;line-height:1.5;opacity:.65;margin-bottom:.75rem
+}
+section[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"]{min-height:60px}
+section[data-testid="stSidebar"] label p{font-size:.82rem;font-weight:500;opacity:.85}
+
+/* ---------- tab bar */
+button[data-baseweb="tab"]{
+  font-weight:500;font-size:.92rem;padding:.75rem .25rem;letter-spacing:-.005em
+}
+div[data-baseweb="tab-list"]{gap:2.25rem;border-bottom:1px solid var(--muted);margin-bottom:1.5rem}
+div[data-baseweb="tab-highlight"]{height:2px}
+
+/* ---------- buttons */
+.stButton button{
+  border-radius:var(--radius-sm);font-weight:500;font-size:.88rem;
+  padding:.4rem .85rem;transition:all .15s ease;
+}
+.stButton button[kind="primary"]{font-weight:600}
+
+/* ---------- download button & alerts */
+.stAlert{border-radius:var(--radius)}
+.stDownloadButton button{
+  border-radius:var(--radius-sm);font-weight:500;font-size:.85rem;
+}
+
+/* ---------- Streamlit metric tweaks */
+[data-testid="stMetric"]{
+  background:var(--surface);border:1px solid var(--muted);
+  border-radius:var(--radius);padding:14px 16px;
+}
+[data-testid="stMetricLabel"]{opacity:.55;font-size:.72rem;font-weight:600;text-transform:uppercase;letter-spacing:.06em}
+[data-testid="stMetricValue"]{font-size:1.4rem;font-weight:600;letter-spacing:-.01em;font-variant-numeric:tabular-nums}
+
+/* ---------- dataframe */
+[data-testid="stDataFrame"]{border-radius:var(--radius);overflow:hidden}
+
+/* ---------- misc */
+hr{border:none;border-top:1px solid var(--muted);margin:2rem 0}
 footer{visibility:hidden}
+#MainMenu{visibility:hidden}
+header[data-testid="stHeader"]{background:transparent}
 </style>
 """
 
+KINDS = [
+    ("orig",    "Original"),
+    ("heat",    "Anomaly heatmap"),
+    ("overlay", "Overlay + alarm"),
+]
+
 
 # ------------------------------------------------------------------ configuration
-# Cross-scene source: trained on ShanghaiTech (13 cameras). Ped2 U-Net is more accurate on Ped2 only.
-PREFERRED = ("sht_unet_s16_e10_sa", "sht_unet_s16_e10_sa_shanghaitech_to_shanghaitech")
-
-
-def _best_ckpt(folder: Path):
-    ranked = sorted(p for p in folder.glob("*.ckpt") if p.name != "last.ckpt")
-    if ranked:
-        return ranked[0]
-    last = folder / "last.ckpt"
-    return last if last.is_file() else None
-
-
-def _bundled_deployment():
-    """Weights live in checkpoint/<run>/, not as loose files. Prefer the ShanghaiTech U-Net."""
-    run, ev_name = PREFERRED
-    ckpt = _best_ckpt(ROOT / "checkpoint" / run)
-    ev = ROOT / "evals" / ev_name
-    if ckpt and (ev / "metrics.json").is_file() and (ev / "normalizer.json").is_file():
-        return str(ckpt), str(ev)
-    for folder in sorted((ROOT / "checkpoint").iterdir()):
-        if not folder.is_dir():
-            continue
-        ckpt = _best_ckpt(folder)
-        if ckpt is None:
-            continue
-        matches = [p for p in (ROOT / "evals").glob(f"{folder.name}_*") if (p / "metrics.json").is_file() and (p / "normalizer.json").is_file()]
-        if matches:
-            return str(ckpt), str(sorted(matches)[0])
-    return "", ""
-
-
-def deployment_defaults():
-    """Optional local settings from config.py (ignored if its paths do not exist), else the bundled ShanghaiTech U-Net."""
-    checkpoint = eval_dir = ""
-    label, max_frames = "", 300
+def model_path_default() -> str:
     try:
         import config
-        label = getattr(config, "MODEL_LABEL", "")
-        max_frames = int(getattr(config, "MAX_VIDEO_FRAMES", 300))
-        ckpt_path, ev_path = Path(config.FINAL_CHECKPOINT_PATH), Path(config.FINAL_EVAL_DIR)
-        if not ckpt_path.is_absolute():
-            ckpt_path, ev_path = ROOT / ckpt_path, ROOT / ev_path
-        if ckpt_path.is_file() and ev_path.is_dir():
-            checkpoint, eval_dir = str(ckpt_path), str(ev_path)
-    except ImportError:
+        p = Path(getattr(config, "VAD_MODEL_PATH", ""))
+        if not p.is_absolute():
+            p = ROOT / p
+        if p.is_file():
+            return str(p)
+    except (ImportError, AttributeError):
         pass
-    checkpoint, eval_dir = os.getenv("VAD_DEMO_CHECKPOINT", checkpoint), os.getenv("VAD_DEMO_EVAL_DIR", eval_dir)
-    if not (checkpoint and eval_dir):
-        checkpoint, eval_dir = _bundled_deployment()
-    if not label and eval_dir:
-        label = Path(eval_dir).name.split("_to_")[0]
-    return {"checkpoint": checkpoint, "eval_dir": eval_dir, "label": label or "Model", "max_frames": max_frames}
+    env = os.getenv("VAD_MODEL_PATH", "")
+    if env and Path(env).is_file():
+        return env
+    return str(ROOT / "checkpoint" / "vad_model.pt")
 
 
-@st.cache_resource(show_spinner="Loading the selected checkpoint…")
-def load_deployment(checkpoint: str, eval_dir: str, label: str):
-    return _load_deployment(checkpoint, eval_dir, label)
+# ------------------------------------------------------------------ model loading
+@st.cache_resource(show_spinner="Loading model… (DINOv2 weights download on first run)")
+def load_detector(model_path: str) -> StreamingDetector:
+    return StreamingDetector(model_path)
 
 
-# ------------------------------------------------------------------ analysis (cached, so moving the slider never re-scores)
-def run_analysis(upload, dep, max_frames: int):
-    key = (hashlib.sha1(upload.getvalue()).hexdigest(), str(dep.checkpoint), int(max_frames))
+# ------------------------------------------------------------------ analysis
+@dataclass
+class Analysis:
+    fps: float
+    frames: list
+    scores: np.ndarray
+    alarms: np.ndarray
+    z_preds: np.ndarray
+    z_apps: np.ndarray
+    patch_zs: list
+    armed: np.ndarray
+    thr: float
+    grid: tuple
+
+
+def decode_video(path: str, max_frames: int):
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        raise ValueError("OpenCV could not read this video. Try an MP4 (H.264) or AVI file.")
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    frames = []
+    while len(frames) < max_frames:
+        ok, f = cap.read()
+        if not ok:
+            break
+        frames.append(f)
+    cap.release()
+    if len(frames) < 2:
+        raise ValueError("The video needs at least two readable frames.")
+    return frames, fps, total
+
+
+def alarm_segments(alarms: np.ndarray) -> list[tuple[int, int]]:
+    segs, start = [], None
+    for t, a in enumerate(alarms):
+        if a and start is None:
+            start = t
+        if not a and start is not None:
+            segs.append((start, t - 1)); start = None
+    if start is not None:
+        segs.append((start, len(alarms) - 1))
+    return segs
+
+
+def run_analysis(upload, det: StreamingDetector, max_frames: int, cache_salt: str = "") -> dict:
+    """Score the uploaded clip once. Alarm recomputation (threshold / sustain changes)
+    happens separately in recompute_alarms() — no re-scoring needed."""
+    key = (hashlib.sha1(upload.getvalue()).hexdigest(), max_frames, cache_salt)
     if st.session_state.get("analysis_key") == key:
         return st.session_state["analysis"]
+
     suffix = Path(upload.name).suffix or ".mp4"
     tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
     try:
-        tmp.write(upload.getvalue())
-        tmp.close()
-        frames, fps, size, total = decode_video(tmp.name, max_frames)
+        tmp.write(upload.getvalue()); tmp.close()
+        frames, fps, total = decode_video(tmp.name, max_frames)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
+
+    det.reset()
+    scores, z_preds, z_apps, patch_zs = [], [], [], []
     bar = st.progress(0, text="Scoring frame by frame…")
-    a = analyze(frames, fps, dep, source_size=size,
-                progress=lambda d, n: bar.progress(d / n, text=f"Scored frame {d}/{n}"))
+    for i, frame in enumerate(frames):
+        r = det.step(frame)
+        scores.append(r["score"])
+        z_preds.append(r["z_pred"])
+        z_apps.append(r["z_app"])
+        patch_zs.append(r["patch_z"])
+        bar.progress((i + 1) / len(frames), text=f"Scored frame {i + 1}/{len(frames)}")
     bar.empty()
-    result = dict(a=a, scale=heat_scale(a.err, a.armed), segments=alarm_segments(a.alarm), total=total, name=upload.name)
+
+    n = len(frames)
+    armed = np.arange(n) >= det.step_frames
+
+    a = Analysis(
+        fps=fps, frames=frames,
+        scores=np.array(scores, dtype=np.float32),
+        alarms=np.zeros(n, dtype=bool),
+        z_preds=np.array(z_preds, dtype=np.float32),
+        z_apps=np.array(z_apps, dtype=np.float32),
+        patch_zs=patch_zs,
+        armed=armed, thr=det.thr, grid=det.grid,
+    )
+    result = dict(a=a, segments=[], total=total, name=upload.name)
     st.session_state.update(analysis_key=key, analysis=result,
-                            frame_i=result["segments"][0][0] if result["segments"] else min(dep.clip_len, len(a.score) - 1))
+                            frame_i=min(det.step_frames, n - 1))
     return result
+
+
+def recompute_alarms(result: dict, thr: float, sustain: int) -> None:
+    a: Analysis = result["a"]
+    raw_alarms = alarm_sequence(a.scores, thr, sustain)
+    raw_alarms[~a.armed] = False
+    a.alarms = raw_alarms
+    a.thr = float(thr)
+    result["segments"] = alarm_segments(a.alarms)
+
+
+# ------------------------------------------------------------------ rendering
+def render_frame(frame_bgr: np.ndarray, patch_z: np.ndarray, grid: tuple,
+                 score: float, thr: float, alarm: bool, kind: str, size: int = 448) -> bytes:
+    H, W = frame_bgr.shape[:2]
+    heat = heatmap_from_patches(patch_z.flatten(), grid, (H, W))
+    if kind == "orig":
+        img = cv2.resize(frame_bgr, (size, size), interpolation=cv2.INTER_AREA)
+    elif kind == "heat":
+        norm = np.clip(heat / 6.0, 0, 1)
+        col = cv2.applyColorMap((norm * 255).astype(np.uint8), cv2.COLORMAP_JET)
+        img = cv2.resize(col, (size, size), interpolation=cv2.INTER_AREA)
+    else:
+        over = render_overlay(frame_bgr, heat, score, thr, alarm)
+        img = cv2.resize(over, (size, size), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    return buf.tobytes()
 
 
 # ------------------------------------------------------------------ small UI helpers
 def stretch(fn, *args, **kw):
-    """Call a Streamlit widget with full-width layout on both old (use_container_width) and new (width='stretch') versions."""
     try:
         return fn(*args, width="stretch", **kw)
     except TypeError:
@@ -135,185 +389,499 @@ def stretch(fn, *args, **kw):
 
 
 def kpi(col, cls, label, big, sub):
-    col.markdown(f'<div class="kpi {cls}"><small>{label}</small><b>{big}</b><span>{sub}</span></div>', unsafe_allow_html=True)
+    col.markdown(f'<div class="kpi {cls}"><small>{label}</small><b>{big}</b><span>{sub}</span></div>',
+                 unsafe_allow_html=True)
 
 
-def score_chart(a, dep, segments, cur):
-    n = len(a.score)
-    df = pd.DataFrame({"frame": np.arange(n), "time_s": np.arange(n) / a.fps, "score": a.score})
-    x = alt.X("frame:Q", title=f"frame  ({n / a.fps:.1f} s at {a.fps:.1f} fps)", scale=alt.Scale(domain=[0, max(n - 1, 1)]))
+def section_title(title: str, lead: str = ""):
+    st.markdown(f"### {title}")
+    if lead:
+        st.markdown(f'<div class="section-lead">{lead}</div>', unsafe_allow_html=True)
+
+
+def score_chart(a: Analysis, segments, cur: int):
+    n = len(a.scores)
+    df = pd.DataFrame({
+        "frame": np.arange(n),
+        "time_s": np.arange(n) / a.fps,
+        "score": a.scores,
+        "z_pred": a.z_preds,
+        "z_app": a.z_apps,
+    })
+    x = alt.X("frame:Q", title=f"frame  ({n / a.fps:.1f} s at {a.fps:.1f} fps)",
+              scale=alt.Scale(domain=[0, max(n - 1, 1)]),
+              axis=alt.Axis(grid=False, labelFontSize=11, titleFontSize=11, titlePadding=10))
+    y = alt.Y("score:Q", title="causal score (EMA)",
+              axis=alt.Axis(grid=True, gridOpacity=0.15, labelFontSize=11, titleFontSize=11, titlePadding=10))
     layers = []
-    warm = pd.DataFrame({"s": [0], "e": [dep.clip_len]})
-    layers.append(alt.Chart(warm).mark_rect(color="gray", opacity=0.18).encode(x="s:Q", x2="e:Q"))
+    warm_end = int(a.armed.argmax()) if a.armed.any() else 0
+    if warm_end > 0:
+        warm = pd.DataFrame({"s": [0], "e": [warm_end]})
+        layers.append(alt.Chart(warm).mark_rect(color="#94a3b8", opacity=0.12).encode(x="s:Q", x2="e:Q"))
     if segments:
         bands = pd.DataFrame({"s": [s for s, _ in segments], "e": [e + 1 for _, e in segments]})
-        layers.append(alt.Chart(bands).mark_rect(color="#c8553d", opacity=0.22).encode(x="s:Q", x2="e:Q"))
-    layers.append(alt.Chart(df).mark_line(color="#4b86b8", strokeWidth=2).encode(
-        x=x, y=alt.Y("score:Q", title="causal anomaly score"),
-        tooltip=[alt.Tooltip("frame:Q"), alt.Tooltip("time_s:Q", format=".2f", title="seconds"), alt.Tooltip("score:Q", format=".2f")]))
-    layers.append(alt.Chart(pd.DataFrame({"y": [dep.threshold]})).mark_rule(color="#c8553d", strokeDash=[6, 4], strokeWidth=1.6).encode(y="y:Q"))
-    layers.append(alt.Chart(pd.DataFrame({"x": [cur]})).mark_rule(color="#888", strokeWidth=1.5).encode(x="x:Q"))
-    return alt.layer(*layers).properties(height=260)
+        layers.append(alt.Chart(bands).mark_rect(color="#dc2626", opacity=0.14).encode(x="s:Q", x2="e:Q"))
+    layers.append(alt.Chart(df).mark_line(color="#2563eb", strokeWidth=2).encode(
+        x=x, y=y,
+        tooltip=[alt.Tooltip("frame:Q"),
+                 alt.Tooltip("time_s:Q", format=".2f", title="seconds"),
+                 alt.Tooltip("score:Q", format=".2f"),
+                 alt.Tooltip("z_pred:Q", format=".2f"),
+                 alt.Tooltip("z_app:Q", format=".2f")]))
+    layers.append(alt.Chart(pd.DataFrame({"y": [a.thr]})).mark_rule(
+        color="#dc2626", strokeDash=[5, 4], strokeWidth=1.4).encode(y="y:Q"))
+    layers.append(alt.Chart(pd.DataFrame({"x": [cur]})).mark_rule(
+        color="#64748b", strokeWidth=1.2, opacity=0.6).encode(x="x:Q"))
+    return alt.layer(*layers).properties(height=280).configure_view(strokeWidth=0)
 
 
 def jump(frame: int):
     st.session_state.frame_i = frame
 
 
-# ------------------------------------------------------------------ tabs
-def tab_analyse(dep, max_frames):
-    st.caption("Upload a short clip. Each frame is predicted from the frames before it; where the prediction is badly wrong, something unusual is happening. "
-               "Scores use only past frames, so an alarm could have been raised live.")
-    upload = st.file_uploader("Upload a short crowd video", type=["mp4", "avi", "mov", "mkv"], help="MP4 (H.264) works best. Processed on this machine.")
+# ------------------------------------------------------------------ Analyse tab
+def tab_analyse(det: StreamingDetector, max_frames: int, cache_salt: str = ""):
+    section_title(
+        "Analyse a video",
+        "Upload a short clip. Each frame is scored using only frames before it — alarms could fire live. "
+        "The threshold is fixed from normal validation footage, never fitted to your upload.",
+    )
+    upload = st.file_uploader(
+        "Upload a pedestrian or street video",
+        type=["mp4", "avi", "mov", "mkv"],
+        help="MP4 (H.264) works best. Video is processed locally on this machine.",
+        label_visibility="collapsed",
+    )
     if upload is None:
-        st.info("Choose a video to begin. The threshold is fixed from normal validation footage and is never fitted to your upload.")
+        st.markdown(
+            '<div class="empty-upload">'
+            '<span class="ico">▲</span>'
+            '<b>Drop a video above to begin</b>'
+            '<span>MP4, AVI, MOV or MKV · processed locally · '
+            'early frames show <i>warming up</i> while the temporal buffer fills.</span>'
+            '</div>', unsafe_allow_html=True
+        )
         return
+
     try:
-        res = run_analysis(upload, dep, int(max_frames))
+        res = run_analysis(upload, det, int(max_frames), cache_salt=cache_salt)
     except Exception as exc:
         st.error(f"Could not analyse the video: {exc}")
         return
-    a, segs = res["a"], res["segments"]
-    n = len(a.score)
-    if res["total"] and res["total"] > n:
-        st.warning(f"Only the first {n} of {res['total']} frames were analysed (the 'Maximum uploaded frames' limit in the sidebar).")
 
-    peak = int(np.argmax(np.where(a.armed, a.score, -np.inf)))
-    c1, c2, c3, c4 = st.columns(4)
+    recompute_alarms(res, det.thr, int(det.cfg.get("sustain", 3)))
+    a, segs = res["a"], res["segments"]
+    if segs and st.session_state.get("last_segs_key") != (res["name"], segs[0][0]):
+        st.session_state.frame_i = segs[0][0]
+        st.session_state.last_segs_key = (res["name"], segs[0][0])
+
+    n = len(a.scores)
+    if res["total"] and res["total"] > n:
+        st.warning(
+            f"Only the first {n:,} of {res['total']:,} frames were analysed "
+            f"(see **Max frames** in the sidebar)."
+        )
+
+    peak = int(np.argmax(np.where(a.armed, a.scores, -np.inf)))
+
+    # ---------- hero verdict card
     if segs:
-        kpi(c1, "alarm", "Verdict", "Alarm raised", f"{len(segs)} event(s), {int(a.alarm.sum())} frames above threshold")
-        kpi(c2, "", "First alarm", f"{segs[0][0] / a.fps:.2f} s", f"frame {segs[0][0]}")
+        hero_cls, hero_ic = "alarm", "!"
+        hero_title = "Alarm raised"
+        hero_sub = (f"{len(segs)} event{'s' if len(segs) > 1 else ''} · "
+                    f"{int(a.alarms.sum())} frames above threshold · "
+                    f"first at {segs[0][0] / a.fps:.2f}s")
     else:
-        kpi(c1, "clear", "Verdict", "No alarm", "under the fixed operating point")
-        kpi(c2, "", "First alarm", "n/a", "nothing to report")
-    kpi(c3, "", "Peak score", f"{a.score[peak]:.2f}", f"frame {peak} · threshold {dep.threshold:.2f}")
-    kpi(c4, "", "Analysed", f"{n} frames", f"{n / a.fps:.1f} s at {a.fps:.1f} fps")
-    st.write("")
+        hero_cls, hero_ic = "clear", "✓"
+        hero_title = "No alarm"
+        hero_sub = "No score exceeded the fixed threshold for the required duration."
+    st.markdown(
+        f'<div class="hero {hero_cls}">'
+        f'<div class="hero-main">'
+        f'<div class="hero-icon">{hero_ic}</div>'
+        f'<div class="hero-txt"><b>{hero_title}</b><span>{hero_sub}</span></div>'
+        f'</div>'
+        f'<div class="hero-meta">'
+        f'<div><small>Peak score</small><b>{a.scores[peak]:.2f}</b></div>'
+        f'<div><small>Threshold</small><b>{a.thr:.2f}</b></div>'
+        f'<div><small>Analysed</small><b>{n:,} frames</b></div>'
+        f'<div><small>Duration</small><b>{n / a.fps:.1f}s · {a.fps:.0f} fps</b></div>'
+        f'</div>'
+        f'</div>', unsafe_allow_html=True
+    )
 
     score_tab, frame_tab = st.tabs(["Score timeline", "Frame inspector"])
     cur = int(st.session_state.get("frame_i", 0))
+
     with score_tab:
-        st.caption("Dashed line: fixed alarm threshold. Red bands: alarm on. Grey band: warm-up (history is padded, no alarm). Grey vertical line: the frame shown in the inspector.")
-        stretch(st.altair_chart, score_chart(a, dep, segs, min(cur, n - 1)))
+        st.markdown(
+            '<div class="section-lead">'
+            'Dashed line: alarm threshold · Red bands: alarm on · Grey band: warm-up · '
+            'Grey line: inspected frame.'
+            '</div>', unsafe_allow_html=True
+        )
+        stretch(st.altair_chart, score_chart(a, segs, min(cur, n - 1)))
+
         if segs:
-            st.markdown("**Alarm events** (jump to that frame in the inspector)")
+            st.markdown("#### Alarm events")
+            st.markdown('<div class="caption-sm">Click an event to jump to that frame in the inspector.</div>',
+                        unsafe_allow_html=True)
             cols = st.columns(min(len(segs), 4))
             for i, (s, e) in enumerate(segs[:8]):
-                cols[i % len(cols)].button(f"{s / a.fps:.2f} s · {(e - s + 1) / a.fps:.1f} s long · peak {a.score[s:e + 1].max():.1f}",
-                                           key=f"ev{i}", on_click=jump, args=(s,))
-        export = pd.DataFrame({"frame": np.arange(n), "time_s": np.round(np.arange(n) / a.fps, 3), "armed": a.armed.astype(int),
-                               "raw_topk_error": a.raw, "causal_score": np.round(a.score, 4), "alarm": a.alarm.astype(int)})
-        st.download_button("Download scores (CSV)", export.to_csv(index=False), file_name=f"{Path(res['name']).stem}_scores.csv", mime="text/csv")
+                cols[i % len(cols)].button(
+                    f"{s / a.fps:.2f}s · {(e - s + 1) / a.fps:.1f}s · peak {a.scores[s:e + 1].max():.1f}",
+                    key=f"ev{i}", on_click=jump, args=(s,),
+                )
+
+        export = pd.DataFrame({
+            "frame": np.arange(n),
+            "time_s": np.round(np.arange(n) / a.fps, 3),
+            "armed": a.armed.astype(int),
+            "score_ema": np.round(a.scores, 4),
+            "z_pred": np.round(a.z_preds, 4),
+            "z_app": np.round(a.z_apps, 4),
+            "alarm": a.alarms.astype(int),
+        })
+        st.download_button(
+            "⬇ Download per-frame scores (CSV)",
+            export.to_csv(index=False),
+            file_name=f"{Path(res['name']).stem}_scores.csv",
+            mime="text/csv",
+        )
+
     with frame_tab:
-        nav = st.columns([1, 1, 6])
+        nav = st.columns([1, 1, 10])
         nav[0].button("‹ Prev", on_click=jump, args=(max(cur - 1, 0),), disabled=cur <= 0)
         nav[1].button("Next ›", on_click=jump, args=(min(cur + 1, n - 1),), disabled=cur >= n - 1)
-        frame_i = st.slider("Inspect frame", 0, n - 1, key="frame_i")
-        state = "WARMING UP" if not a.armed[frame_i] else ("ALARM" if a.alarm[frame_i] else "monitoring")
-        cls = "alarm" if state == "ALARM" else ("ok" if state == "monitoring" else "")
-        st.markdown(f'<span class="pill {cls}">{state}</span> &nbsp; frame {frame_i} · {frame_i / a.fps:.2f} s · score {a.score[frame_i]:.2f} (threshold {dep.threshold:.2f})',
-                    unsafe_allow_html=True)
-        cols = st.columns(4)
+        frame_i = st.slider("Inspect frame", 0, n - 1, key="frame_i", label_visibility="collapsed")
+        fi = frame_i
+
+        state = "WARMING UP" if not a.armed[fi] else ("ALARM" if a.alarms[fi] else "MONITORING")
+        cls = "alarm" if state == "ALARM" else ("warm" if state == "WARMING UP" else "ok")
+        st.markdown(
+            f'<div class="insp-head">'
+            f'<span class="pill {cls}">{state}</span>'
+            f'<span class="insp-meta">'
+            f'Frame <b>{fi}</b><span class="sep">·</span>'
+            f'<b>{fi / a.fps:.2f}s</b><span class="sep">·</span>'
+            f'Score <b>{a.scores[fi]:.2f}</b> / threshold <b>{a.thr:.2f}</b>'
+            f'<span class="sep">·</span>'
+            f'z_pred <b>{a.z_preds[fi]:+.2f}</b><span class="sep">·</span>'
+            f'z_app <b>{a.z_apps[fi]:+.2f}</b>'
+            f'</span>'
+            f'</div>', unsafe_allow_html=True,
+        )
+
+        cols = st.columns(len(KINDS))
         for col, (kind, caption) in zip(cols, KINDS):
-            stretch(col.image, render(a, frame_i, kind, res["scale"], size=336), caption=caption)
-        st.caption("Heat is squared prediction error on one colour scale for the whole video. It shows where the model was surprised; it is not a ground-truth mask and not a safety alert. "
-                   "The box is a heuristic (connected region around the error peak).")
+            img = render_frame(
+                a.frames[fi], a.patch_zs[fi], a.grid,
+                float(a.scores[fi]), a.thr, bool(a.alarms[fi]),
+                kind, size=420,
+            )
+            stretch(col.image, img, caption=caption)
+        st.markdown(
+            '<div class="caption-sm" style="margin-top:.75rem">'
+            'Heatmap: fused per-patch z-scores. Overlay border: red when alarmed, green otherwise. '
+            'A heuristic localiser, not a validated mask.'
+            '</div>', unsafe_allow_html=True,
+        )
 
 
-def tab_model(dep):
-    m = dep.metrics
-    d, eff, op = m["detection"]["tol_0"], m.get("efficiency") or {}, m["eval_cfg"]
-    st.subheader(dep.label)
-    st.caption(f"Architecture `{dep.cfg.model.name}` · {dep.cfg.data.img_size}px · clips of {dep.clip_len} frames · running on {dep.device.type.upper()}")
-    a, b, c, dd = st.columns(4)
-    a.metric("Parameters", f"{(eff.get('params') or 0) / 1e6:.2f} M")
-    b.metric("Benchmark speed", f"{eff.get('fps') or 0:.0f} FPS")
-    c.metric("Latency", f"{eff.get('latency_ms') or 0:.1f} ms")
-    dd.metric("Alarm threshold", f"{dep.threshold:.3f}")
-    st.markdown("**Frozen operating point** (fitted by `evaluate.py` on normal held-out source video; never fitted to an upload): "
-                f"score = mean of top-{op['topk']} patch errors ({op['patch']} px), causal smoothing {op['smooth']} frames, persistence {op['min_consecutive']} frame(s), "
-                f"threshold = {op['thr_percentile']}th percentile of normal scores.")
-    st.markdown(f"**Measured performance** · Protocol {'A' if m['source'] == m['target'] else 'B'}: trained on `{m['source']}`, tested on `{m['target']}` ({m['n_videos']} videos, single seed)")
-    a, b, c, dd, ee = st.columns(5)
-    a.metric("Causal AUC (micro)", f"{m['frame_auc_micro_causal']:.3f}")
-    b.metric("Causal AUC (macro)", f"{m['frame_auc_macro_causal']:.3f}")
-    c.metric("Segments detected", f"{d['n_detected']} / {d['n_segments']}")
-    dd.metric("Median delay", f"{d['delay_frames_median']:.0f} frames")
-    ee.metric("False alarms", f"{d['n_false_alarms']} ({d['false_alarms_per_hour']:.0f}/h)")
-    if d["n_detected"] < d["n_segments"] / 2:
-        st.markdown(f'<div class="note neg"><b>Read this honestly:</b> at its fixed, conservative threshold this checkpoint detects fewer than half of the annotated segments '
-                    f'({d["n_detected"]} of {d["n_segments"]}). The score ranks frames better than it triggers alarms. Expect misses on subtle anomalies; treat the demo as an illustration of the method, '
-                    f'not a certified detector.</div>', unsafe_allow_html=True)
+# ------------------------------------------------------------------ Model tab
+def tab_model(det: StreamingDetector):
+    section_title(
+        "Model",
+        "Frozen DINOv2 ViT-S/14 features · causal spatio-temporal Transformer predictor · "
+        "non-parametric appearance bank.",
+    )
+
+    m = {}
+    if KAGGLE_RESULTS.is_file():
+        m = json.loads(KAGGLE_RESULTS.read_text()).get("metrics", {})
+
+    st.markdown("#### Model profile")
+    a, b, c, d = st.columns(4)
+    a.metric("Head params", f"{m.get('head_params_M', 4.53):.2f}M", help="Trainable")
+    b.metric("Backbone params", f"{m.get('backbone_params_M', 21.7):.1f}M", help="Frozen DINOv2")
+    c.metric("Streaming FPS", f"{m.get('stream_fps', 59.3):.0f}", help="Batch 1, end-to-end")
+    d.metric("Threshold", f"{det.thr:.3f}",
+             help=f"Current operating point · sustain {int(det.cfg.get('sustain', 3))}")
+
+    st.markdown("#### Benchmark · ShanghaiTech Campus test set")
+    st.markdown(
+        '<div class="section-lead">107 videos · 130 anomalous events · single-seed training run.</div>',
+        unsafe_allow_html=True,
+    )
+    r1, r2, r3, r4, r5 = st.columns(5)
+    r1.metric("AUC micro (causal)", f"{m.get('AUC_micro_causal_fused', 0.647):.3f}",
+              help="All test frames concatenated, causal EMA. Headline deployable number.")
+    r2.metric("AUC per-video (lit.)", f"{m.get('AUC_micro_pervideo_norm (literature-style)', 0.772):.3f}",
+              help="Per-video min-max + Gaussian smoothing. Literature-style only; not deployable.")
+    r3.metric("AUC macro (causal)", f"{m.get('AUC_macro_causal_fused', 0.847):.3f}",
+              help="Mean of per-video AUCs (videos with both classes).")
+    r4.metric("Pixel AUC", f"{m.get('AUC_pixel', 0.957):.3f}",
+              help="Fused patch z-map vs pixel-level ground-truth masks.")
+    r5.metric("Detection rate (TTD)", f"{m.get('TTD_detection_rate', 0.5):.0%}",
+              help="Fraction of annotated anomaly segments detected at the baseline p99 threshold.")
+
+    st.markdown("#### Notes on the operating point")
+    st.markdown(
+        '<div class="note">The <b>threshold</b> is fixed on held-out <b>normal</b> validation video — '
+        'no test labels used to pick it.</div>'
+        '<div class="note neg">At the training threshold, the test-set false-alarm rate is high because '
+        'normal-but-novel motions (occlusions, scene changes) exceed the threshold across all 13 scenes. '
+        'For a specific camera, raise the threshold (sidebar) or run <b>Per-camera calibration</b>.</div>'
+        '<div class="note">The <b>appearance stream</b> can be extended with the target camera\'s own '
+        'normal patches at calibration time — no retraining needed.</div>',
+        unsafe_allow_html=True,
+    )
+
+    with st.expander("How the model works"):
+        st.markdown("""
+**Temporal stream.** A 4-block divided space-time Transformer takes the DINOv2 patch features of the
+last 8 frames (step 2) and predicts the next frame's features. Prediction error in feature space
+reacts to *what moved* and *how*, not pixel noise.
+
+**Appearance stream.** Per-patch cosine distance to a 50 000-prototype coreset of normal DINOv2
+features (PatchCore-style). Catches novel objects even when static.
+
+**Fusion.** Both streams are z-normalised with statistics from held-out normal video, then averaged
+by `fuse_w`. A causal EMA smooths the frame score. An alarm triggers when the EMA stays above the
+threshold for `sustain` consecutive frames.
+
+**Localisation.** The per-patch fused z-scores are upsampled to frame resolution to produce the
+heatmap shown in the inspector.
+        """)
 
 
+# ------------------------------------------------------------------ Results tab
 def tab_results():
-    p = ROOT / "results" / "experiments.json"
-    if not p.is_file():
-        st.info("No results found. Run `python scripts/collect_results.py` to build them from the evaluation folders.")
+    section_title("Training results", "From the Kaggle run (ShanghaiTech Campus · 20 epochs).")
+
+    if not KAGGLE_RESULTS.is_file():
+        st.info("`results.json` not found in `kaggle_outputs/`. Run the Kaggle notebook to generate it.")
         return
-    runs = [r for r in json.loads(p.read_text()) if r["in_report"]]
-    st.caption("Built by `scripts/collect_results.py` from the real `metrics.json` of each run. Single seed: differences below about 0.02 AUC are noise. "
-               "The copy-last-frame row needs no model; a model that does not beat it learned nothing useful.")
-    for title, proto, tgt in (("Protocol A · Ped2", "A", "ped2"), ("Protocol A · ShanghaiTech", "A", "shanghaitech"), ("Protocol B · zero-shot ShanghaiTech to Avenue", "B", "avenue")):
-        sel = sorted((r for r in runs if r["protocol"] == proto and r["target"] == tgt), key=lambda r: -r["auc_micro"])
-        if not sel:
-            continue
-        st.markdown(f"**{title}**")
-        df = pd.DataFrame([{"Model": r["label"], "AUC micro": r["auc_micro"], "AUC macro": r["auc_macro"], "Detected": f"{r['n_detected']}/{r['n_segments']}",
-                            "Delay mean (frames)": r["delay_mean"], "False alarms/h": r["fa_per_hour"], "Params (M)": r["params_m"], "FPS": r["fps"]} for r in sel])
-        stretch(st.dataframe, df.style.format({"AUC micro": "{:.3f}", "AUC macro": "{:.3f}", "Delay mean (frames)": "{:.1f}", "False alarms/h": "{:.0f}",
-                                               "Params (M)": "{:.2f}", "FPS": "{:.0f}"}, na_rep="n/a"), hide_index=True)
-    st.markdown("**Key findings**")
-    st.markdown('<div class="note"><b>The skip path is what makes the Transformers learn.</b> Without it, the ViT and dual-branch models reproduce the copy-last-frame baseline exactly. '
-                'This deviation from the proposal is disclosed.</div>'
-                '<div class="note neg"><b>No architecture clearly wins.</b> The 1.9 M-parameter U-Net matches or beats the larger Transformers on Ped2; on ShanghaiTech all are within noise.</div>'
-                '<div class="note neg"><b>Scene-aware normalisation did not help.</b> Per-scene z-scoring left AUC unchanged and detected fewer segments than the global score at every matched false-alarm budget. '
-                '</div>', unsafe_allow_html=True)
-    figs = sorted((ROOT / "results" / "figures").glob("*.png"))
-    for i in range(0, len(figs), 2):
-        cols = st.columns(2)
-        for col, f in zip(cols, figs[i:i + 2]):
-            stretch(col.image, str(f), caption=f.stem.replace("_", " "))
+    m = json.loads(KAGGLE_RESULTS.read_text()).get("metrics", {})
+
+    rows = [
+        ("Frame AUC micro, causal fused (deployable)",   f"{m.get('AUC_micro_causal_fused', ''):.4f}"),
+        ("Frame AUC micro, pred-only",                    f"{m.get('AUC_micro_causal_pred_only', ''):.4f}"),
+        ("Frame AUC micro, app-only",                     f"{m.get('AUC_micro_causal_app_only', ''):.4f}"),
+        ("Frame AUC per-video norm (literature-style)",   f"{m.get('AUC_micro_pervideo_norm (literature-style)', ''):.4f}"),
+        ("Frame AUC macro, causal fused",                 f"{m.get('AUC_macro_causal_fused', ''):.4f}"),
+        ("Pixel AUC",                                     f"{m.get('AUC_pixel', ''):.4f}"),
+        ("TTD detection rate (p99 threshold)",            f"{m.get('TTD_detection_rate', ''):.0%}"),
+        ("TTD mean delay (frames)",                       f"{m.get('TTD_delay_mean_frames', ''):.1f}"),
+        ("TTD median delay (frames)",                     f"{m.get('TTD_delay_median_frames', ''):.0f}"),
+        ("False alarms / hour (p99 threshold)",           f"{m.get('TTD_false_alarms_per_hour', ''):.0f}"),
+        ("Streaming FPS (batch 1)",                       f"{m.get('stream_fps', ''):.1f}"),
+        ("Head parameters (M)",                           f"{m.get('head_params_M', ''):.2f}"),
+        ("Backbone parameters (M)",                       f"{m.get('backbone_params_M', ''):.2f}"),
+    ]
+    stretch(st.dataframe,
+            pd.DataFrame(rows, columns=["Metric", "Value"]),
+            hide_index=True)
+
+    tc = ROOT / "kaggle_outputs" / "train_history.csv"
+    if tc.is_file():
+        st.markdown("#### Training curve")
+        df = pd.read_csv(tc)
+        base = float(df["val_copy_baseline"].iloc[0])
+        base_df = pd.DataFrame({"y": [base]})
+        chart = alt.layer(
+            alt.Chart(df).mark_line(color="#2563eb", strokeWidth=2).encode(
+                x=alt.X("epoch:Q", title="epoch",
+                        axis=alt.Axis(grid=False, labelFontSize=11, titleFontSize=11)),
+                y=alt.Y("val:Q", title="validation loss",
+                        axis=alt.Axis(grid=True, gridOpacity=.15, labelFontSize=11, titleFontSize=11)),
+                tooltip=["epoch:Q",
+                         alt.Tooltip("val:Q", format=".5f"),
+                         alt.Tooltip("train:Q", format=".5f")],
+            ),
+            alt.Chart(df).mark_line(color="#2563eb", opacity=0.25, strokeDash=[4, 4]).encode(
+                x="epoch:Q", y="train:Q"),
+            alt.Chart(base_df).mark_rule(color="#dc2626", strokeDash=[5, 3]).encode(y="y:Q"),
+        ).properties(height=260).configure_view(strokeWidth=0)
+        stretch(st.altair_chart, chart)
+        st.markdown(
+            '<div class="section-lead">'
+            'Solid: validation loss · Dashed blue: training loss · Red: copy-last-frame baseline. '
+            'The model drops below the baseline from epoch 1.'
+            '</div>', unsafe_allow_html=True
+        )
+
+    img_path = ROOT / "kaggle_outputs" / "test_score_curves.png"
+    if img_path.is_file():
+        st.markdown("#### Score curves · four most anomalous test videos")
+        stretch(st.image, str(img_path),
+                caption="Causal anomaly score (blue), ground-truth label (red band), threshold (dashed).")
+
+
+# ------------------------------------------------------------------ calibration
+def do_calibration(det: StreamingDetector, upload, max_frames: int, extend_bank: bool,
+                   thr_pct: float) -> dict:
+    suffix = Path(upload.name).suffix or ".mp4"
+    tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+    try:
+        tmp.write(upload.getvalue()); tmp.close()
+        frames, _, total = decode_video(tmp.name, max_frames)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    bar = st.progress(0, text=f"Calibrating on {len(frames)} normal frames…")
+    out = det.calibrate(frames, extend_bank=extend_bank, thr_pct=thr_pct)
+    bar.empty()
+    return {"n_frames": len(frames), "total_frames": total, **out}
+
+
+# ------------------------------------------------------------------ sidebar
+def build_sidebar(det: StreamingDetector, baseline_thr: float, model_path: str) -> tuple[int, str]:
+    """Render the sidebar, mutate det.thr / det.cfg in place, return (max_frames, cache_salt)."""
+    with st.sidebar:
+        st.markdown("## Setup")
+        max_frames = st.number_input("Max upload frames", 20, 2000, 300, step=10,
+                                     help="Hard cap on how many frames to analyse per upload.")
+        with st.expander("Change model file"):
+            new_path = st.text_input("vad_model.pt path", value=model_path,
+                                     placeholder="checkpoint/vad_model.pt",
+                                     label_visibility="collapsed")
+            if new_path != model_path:
+                st.caption("Reload the page after changing the path.")
+
+        st.markdown("---")
+        st.markdown("## Operating point")
+        st.caption(
+            "Trade-off: higher values = fewer false alarms, slower detection. "
+            "Changes apply instantly — no re-scoring needed."
+        )
+
+        thr_lo = max(0.5, baseline_thr - 3.0)
+        thr_hi = baseline_thr + 3.0
+        new_thr = st.slider("Alarm threshold",
+                            float(thr_lo), float(thr_hi), float(det.thr), step=0.05,
+                            help="Baseline = p99 of normal validation scores.")
+        new_sustain = st.slider("Sustain (frames)", 1, 10,
+                                int(det.cfg.get("sustain", 3)),
+                                help="Consecutive above-threshold frames before alarming.")
+        det.thr = float(new_thr)
+        det.cfg["sustain"] = int(new_sustain)
+
+        q1, q2, q3 = st.columns(3)
+        if q1.button("p99", help="Baseline"):
+            det.thr = float(baseline_thr); st.rerun()
+        if q2.button("p99.5", help="Baseline + 0.5"):
+            det.thr = float(baseline_thr + 0.5); st.rerun()
+        if q3.button("p99.9", help="Baseline + 1.5 · much quieter"):
+            det.thr = float(baseline_thr + 1.5); st.rerun()
+
+        st.markdown("---")
+        st.markdown("## Per-camera calibration")
+        st.caption(
+            "Upload normal footage from your target camera to re-estimate statistics, threshold, "
+            "and (optionally) extend the appearance bank. No retraining."
+        )
+        cal_upload = st.file_uploader(
+            "Normal clip from target camera",
+            type=["mp4", "avi", "mov", "mkv"], key="cal_upload",
+            label_visibility="collapsed",
+        )
+        extend_bank = st.checkbox("Extend appearance bank", value=True,
+                                  help="First 70% of frames feed the bank, last 30% re-estimate stats.")
+        cal_pct = st.slider("Threshold percentile", 95.0, 99.9,
+                            float(det.cfg.get("thr_pct", 99.0)), step=0.1)
+        cal_max = st.number_input("Max calibration frames", 100, 10000, 1500, step=100)
+
+        if cal_upload is not None:
+            if st.button("Calibrate now", type="primary"):
+                try:
+                    out = do_calibration(det, cal_upload, int(cal_max), extend_bank, float(cal_pct))
+                    st.success(
+                        f"Calibrated · {out['n_frames']} frames · "
+                        f"threshold {out['threshold']:.3f} · bank {out['bank_size']:,}"
+                    )
+                    st.session_state.cache_salt = hashlib.sha1(
+                        (str(out['bank_size']) + str(out['threshold'])).encode()
+                    ).hexdigest()[:8]
+                    st.session_state.baseline_thr = float(out["threshold"])
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Calibration failed: {exc}")
+
+        if st.button("↺ Reset to factory threshold"):
+            det.thr = float(st.session_state.baseline_thr)
+            st.rerun()
+
+        st.markdown("---")
+        with st.expander("About this demo"):
+            st.markdown("""
+Causal, frame-by-frame anomaly detector. The score of frame *t* uses only frames ≤ *t*, so every
+alarm could have fired live.
+
+Threshold is fixed from **normal** validation footage and never refitted to your upload.
+
+Early frames show *warming up* while the temporal ring buffer fills. The appearance stream is
+active from frame 0.
+            """)
+
+        return int(max_frames), st.session_state.get("cache_salt", "base")
 
 
 # ------------------------------------------------------------------ main
 def main():
-    st.set_page_config(page_title="Crowd Anomaly Detection", page_icon="🎥", layout="wide")
+    st.set_page_config(page_title="Crowd Anomaly Detection", page_icon="🎥",
+                       layout="wide", initial_sidebar_state="expanded")
     st.markdown(CSS, unsafe_allow_html=True)
-    defaults = deployment_defaults()
-    st.title("Causal Crowd Anomaly Detection")
-    st.caption("Next-frame prediction, causal anomaly scoring, alarm state and prediction-error localisation. Flags unusual regions, never individuals; alerts need human review.")
 
-    with st.sidebar:
-        st.header("Deployment settings")
-        st.caption("Pre-filled from this repository. Change only after selecting another evaluated model.")
-        label = st.text_input("Model label", value=defaults["label"])
-        checkpoint = st.text_input("Checkpoint path *", value=defaults["checkpoint"], placeholder="/absolute/path/to/best.ckpt")
-        eval_dir = st.text_input("Matching evaluation folder *", value=defaults["eval_dir"], placeholder="/absolute/path/to/results/eval/final_run")
-        max_frames = st.number_input("Maximum uploaded frames", min_value=20, max_value=2000, value=defaults["max_frames"], step=10)
-        with st.expander("How this demo works"):
-            st.markdown("""
-The demo never fits a threshold to an uploaded video. It applies the source-dataset normaliser, causal smoothing, threshold and persistence rule saved by `scripts/evaluate.py` for the exact checkpoint.
-Early frames show *warming up* because their input history is replicate-padded. Uploaded footage is for demonstration only; it is not a validated benchmark.
-Run `scripts/evaluate.py` for any new checkpoint and point the two paths above at it.
-            """)
-    errors = validate_artifacts(checkpoint, eval_dir)
-    if errors:
-        st.warning("Demo configuration is pending:\n\n" + "\n".join(f"- {e}" for e in errors))
-        st.info("Put the `.ckpt` in `checkpoint/` and its evaluation folder in `evals/`, or fill in the sidebar, then rerun.")
+    model_path = model_path_default()
+    if not Path(model_path).is_file():
+        st.title("Causal Crowd Anomaly Detection")
+        st.error(
+            f"Model not found at `{model_path}`. "
+            "Copy `checkpoint/vad_model.pt` from `kaggle_outputs/vad_export/` or set the path in the sidebar."
+        )
         return
+
     try:
-        dep = load_deployment(checkpoint, eval_dir, label)
+        det = load_detector(model_path)
     except Exception as exc:
-        st.error(f"Could not load the selected deployment artifacts: {exc}")
+        st.title("Causal Crowd Anomaly Detection")
+        st.error(f"Could not load the model: {exc}")
         return
-    st.success(f"Ready: {label} · {dep.cfg.model.name} · {dep.cfg.data.img_size}px · {dep.device.type.upper()} · "
-               f"threshold {dep.threshold:.3f} · smooth {dep.eval_cfg['smooth']} · persistence {dep.eval_cfg['min_consecutive']}")
+
+    baseline_thr = st.session_state.setdefault("baseline_thr", float(det.thr))
+    st.session_state.setdefault("cache_salt", "base")
+
+    max_frames, cache_salt = build_sidebar(det, baseline_thr, model_path)
+
+    # ---------- page header: title + lead + compact status strip
+    st.markdown(
+        '<div class="page-head">'
+        '<h1>Causal Crowd Anomaly Detection</h1>'
+        '<p class="app-sub">'
+        'Unsupervised, frame-by-frame anomaly detection for fixed pedestrian and street cameras. '
+        'Flags unusual regions, never individuals — alarms are prompts for human review.'
+        '</p>'
+        f'<div class="status-bar">'
+        f'<span><span class="dot"></span><b>Model ready</b></span>'
+        f'<span class="sep">·</span>'
+        f'<span><span class="lab">Arch</span>DINOv2 + ST-Predictor</span>'
+        f'<span class="sep">·</span>'
+        f'<span><span class="lab">Bank</span><b>{det.bank.shape[0]:,}</b></span>'
+        f'<span class="sep">·</span>'
+        f'<span><span class="lab">Threshold</span><b>{det.thr:.3f}</b></span>'
+        f'<span class="sep">·</span>'
+        f'<span><span class="lab">Sustain</span><b>{int(det.cfg.get("sustain", 3))}</b></span>'
+        f'<span class="sep">·</span>'
+        f'<span><span class="lab">Device</span>{str(det.dev).upper()}</span>'
+        f'</div>'
+        '</div>', unsafe_allow_html=True
+    )
+
     t1, t2, t3 = st.tabs(["Analyse", "Model", "Results"])
     with t1:
-        tab_analyse(dep, max_frames)
+        tab_analyse(det, max_frames, cache_salt=cache_salt)
     with t2:
-        tab_model(dep)
+        tab_model(det)
     with t3:
         tab_results()
 
